@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crosscheck"
+version = "0.1.0"
+description = "A code-review gate that flags a bug only when two independent model families agree on the same defect."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.8"
+authors = [{ name = "Brett Kerigan" }]
+keywords = ["code-review", "llm", "agents", "claude-code", "static-analysis", "convergence"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Software Development :: Quality Assurance",
+]
+# The runtime engine uses only the Python standard library (urllib for the two model APIs).
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+charts = ["matplotlib>=3"]
+
+[tool.pytest.ini_options]
+testpaths = ["engine/tests"]

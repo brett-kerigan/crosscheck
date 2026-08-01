@@ -1,0 +1,23 @@
+# local-only working notes (handoff/TODO) — never publish
+*.local.md
+
+# secrets
+.env
+
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# runtime state + per-turn logs (contain reviewed-project content; never commit)
+engine/state/
+engine/queue/
+engine/audits/
+engine/*.jsonl
+engine/*.log
+engine/health.json
+engine/.monitor_state.json
+
+# regenerable
+engine/embed_cache.json

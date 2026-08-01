@@ -1,0 +1,43 @@
+{
+  "enabled": true,
+  "encyclopedia_enabled": true,
+  "shadow": true,
+  "_shadow_note": "Calibration mode. When true, every turn is still routed, classified, and logged, but the reviewer seats are NEVER called, so spend is $0. Flip to false (globally or per-repo) to go live. PER-REPO OVERRIDE: set repos.<name>.shadow (true/false) to override this global flag for one repo without un-shadowing the rest.",
+  "gemini_enabled": true,
+  "singleton_escalation_enabled": true,
+  "daily_cap_usd": 3.0,
+  "max_surfaced": 3,
+  "ignore_exts": [".md"],
+  "packet_caps": {
+    "prompt_chars": 4000,
+    "context_chars": 3000,
+    "change_chars": 40000
+  },
+  "_seats_note": "Seat slot keys ('mini', 'gemini') are the names the router and seats use; each maps to a model family + tier resolved against models.py. 'mini' is the OpenAI slot, 'gemini' the Google slot.",
+  "seats": {
+    "mini": {
+      "family": "openai",
+      "tier": "standard",
+      "_note": "The OpenAI half of the cross-family always-on reviewer pair."
+    },
+    "gemini": {
+      "family": "google",
+      "tier": "standard",
+      "_note": "The Google half of the cross-family always-on reviewer pair. Noisy solo, but pair-qualified: independent agreement with the OpenAI seat absorbs each family's uncorrelated noise."
+    }
+  },
+  "repos": {
+    "example-repo": {
+      "watched_paths": [
+        "src/core_module.py",
+        "src/data"
+      ],
+      "results_paths": [
+        "out/verdicts"
+      ]
+    }
+  },
+  "skip_repos": [],
+  "audit_self": false,
+  "_cap_note": "daily_cap_usd governs LIVE-review spend only. Cost rows carry a channel field ('live' vs 'experiment'); experiment runs (export CROSSCHECK_COST_CHANNEL=experiment) never eat the live budget."
+}
