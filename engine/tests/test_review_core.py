@@ -3,7 +3,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import review_core, stop_hook, seats  # noqa: E402
 from test_io_layer import VERDICT  # noqa: E402
 
-def _fake_seats(results_log):
+# The per-turn finding row's schema, EXACTLY — a subset check would let a broken extraction
+# leak new keys (or drop old ones) into legacy rows unnoticed.
+LEGACY_KEYS = {"finding_id", "ts", "task_id", "cwd", "repo_root", "task_type",
+               "n_convergent", "seats", "location", "mechanism", "status"}
+
+def _fake_seats(results_log, packets_log=None):
     # VERDICT's mechanism is the contentless "m", which _same_defect refuses to corroborate
     # (empty TF-IDF vector, by design) — give both seats a real mechanism so they converge.
     parsed = dict(json.loads(VERDICT),
@@ -11,6 +16,8 @@ def _fake_seats(results_log):
 
     def fake_run_seat(seat, packet, task_id, config, repo=None):
         results_log.append(seat)
+        if packets_log is not None:
+            packets_log.append(packet)
         return {"seat": seat, "model": "fake-" + seat, "parsed": dict(parsed),
                 "in_tokens": 1, "out_tokens": 1, "cost_est_usd": 0.0}
     return fake_run_seat
@@ -26,31 +33,70 @@ def _config():
             "seats": {"mini": {"family": "openai", "tier": "standard"},
                       "gemini": {"family": "google", "tier": "standard"}}, "repos": {}}
 
+ARTIFACT = "diff --git a/a.py b/a.py\n+x"
+
 def test_review_writes_legacy_finding_schema(tmp_path, monkeypatch):
-    calls = []
-    monkeypatch.setattr(seats, "run_seat", _fake_seats(calls))
+    calls, packets = [], []
+    monkeypatch.setattr(seats, "run_seat", _fake_seats(calls, packets))
     monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
     monkeypatch.setattr(review_core, "FINDINGS", str(tmp_path / "findings.jsonl"))
     monkeypatch.setattr(review_core, "AUDITS_DIR", str(tmp_path / "audits"))
-    out = review_core.review(_task(tmp_path), "diff --git a/a.py b/a.py\n+x", _config())
+    out = review_core.review(_task(tmp_path), ARTIFACT, _config())
     assert out["status"] == "audited" and out["n_flagged"] == 1
+    # Routing equivalence: 'logic' falls back to code-diff → exactly 1 mini then 1 gemini,
+    # in that order, and no escalation (both agree so no singleton).
+    assert calls == ["mini", "gemini"]
+    # Packet equivalence: each seat received a real packet built from the artifact.
+    for p in packets:
+        assert p and ARTIFACT in p and "fix the bug" in p
+    # Audit record equivalence: the written audits/<task_id>.json keeps the legacy shape.
+    audit_rec = json.loads(open(tmp_path / "audits" / "t_eq1.json").read())
+    assert audit_rec["task_id"] == "t_eq1" and audit_rec["task_type"] == "logic"
+    assert audit_rec["truncated"] is False
+    assert audit_rec["escalation_enabled"] is True
+    assert audit_rec["singleton_escalated"] is False and audit_rec["escalation_seat"] is None
+    assert len(audit_rec["results"]) == 2
+    assert [r["seat"] for r in audit_rec["results"]] == ["mini", "gemini"]
+    assert [r["model"] for r in audit_rec["results"]] == ["fake-mini", "fake-gemini"]
+    # Finding-row equivalence: key set EQUALS the legacy set — nothing added, nothing dropped.
     row = json.loads(open(tmp_path / "findings.jsonl").read().splitlines()[0])
-    for key in ("finding_id", "ts", "task_id", "cwd", "repo_root", "task_type",
-                "n_convergent", "seats", "location", "mechanism", "status"):
-        assert key in row
+    assert set(row) == LEGACY_KEYS
+    for key in ("trigger", "commit", "patch_id", "artifact_path"):
+        assert key not in row  # per-turn rows keep the legacy schema exactly
     assert row["status"] == "open"
-    assert "trigger" not in row  # per-turn rows keep the legacy schema exactly
+    assert row["finding_id"] == "f_t_eq1_2"
+    assert row["task_id"] == "t_eq1" and row["task_type"] == "logic"
+    assert row["n_convergent"] == 2 and row["seats"] == ["gemini", "mini"]
 
 def test_source_stamp_lands_on_finding_rows(tmp_path, monkeypatch):
     monkeypatch.setattr(seats, "run_seat", _fake_seats([]))
     monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
     monkeypatch.setattr(review_core, "FINDINGS", str(tmp_path / "findings.jsonl"))
     monkeypatch.setattr(review_core, "AUDITS_DIR", str(tmp_path / "audits"))
-    review_core.review(_task(tmp_path), "diff --git a/a.py b/a.py\n+x", _config(),
+    # Colliding keys ride along deliberately: a source stamp must be additive-only and
+    # must NEVER overwrite a legacy field — "status" stays open, task_id stays the task's.
+    review_core.review(_task(tmp_path), ARTIFACT, _config(),
                        source={"trigger": "commit", "commit": "abc123", "patch_id": "p1",
-                               "artifact_path": "artifacts/t_eq1.diff"})
+                               "artifact_path": "artifacts/t_eq1.diff",
+                               "status": "resolved", "task_id": "hijack"})
     row = json.loads(open(tmp_path / "findings.jsonl").read().splitlines()[0])
     assert row["trigger"] == "commit" and row["commit"] == "abc123" and row["patch_id"] == "p1"
+    assert row["artifact_path"] == "artifacts/t_eq1.diff"
+    assert row["status"] == "open"        # collision refused
+    assert row["task_id"] == "t_eq1"      # collision refused
+    assert set(row) == LEGACY_KEYS | {"trigger", "commit", "patch_id", "artifact_path"}
 
-def test_stop_hook_audit_delegates():
-    assert stop_hook.audit.__wrapped__ is review_core.review
+def test_stop_hook_audit_delegates(monkeypatch):
+    # Behavioral, not identity: audit() must actually CALL review_core.review with its own
+    # args (no source) and return its value — __wrapped__ alone can't prove the call happens.
+    seen = []
+    sentinel = {"status": "sentinel"}
+
+    def fake_review(task, artifact, config, source=None):
+        seen.append((task, artifact, config, source))
+        return sentinel
+    monkeypatch.setattr(review_core, "review", fake_review)
+    task, config = {"task_id": "t_d1"}, {"k": "v"}
+    out = stop_hook.audit(task, "the artifact", config)
+    assert out is sentinel
+    assert seen == [(task, "the artifact", config, None)]
