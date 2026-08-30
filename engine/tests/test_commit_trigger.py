@@ -1,8 +1,9 @@
 """Trigger main loop + coverage journal: frontier walk, patch-id keying, torn-journal
-tolerance, observer identity. review_core.review is mocked — no seats, no spend."""
-import inspect, io, json, os, subprocess, sys
+tolerance, in-flight claims, observer identity. review_core.review is mocked — no seats,
+no spend (except the seat-error test, which mocks seats.run_seat under the real core)."""
+import inspect, io, json, os, subprocess, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import commit_hook, common, review_core, seats, stop_hook  # noqa: E402
+import commit_hook, common, review_core, seats, stop_hook, stream  # noqa: E402
 from test_commit_collect import CFG, _commit, _git, _repo  # noqa: E402
 
 
@@ -17,6 +18,7 @@ def _isolate(tmp_path, monkeypatch, calls):
     monkeypatch.setattr(review_core, "review", _recorder(calls))
     monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "commit_reviews.jsonl"))
     monkeypatch.setattr(commit_hook, "ARTIFACTS", str(tmp_path / "artifacts"))
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
 
 
 def test_fresh_sha_reviews_once_journals_and_persists_artifact(tmp_path, monkeypatch):
@@ -150,6 +152,80 @@ def test_parked_outcome_is_retried_with_a_fresh_task_id(tmp_path, monkeypatch):
             open(tmp_path / "commit_reviews.jsonl", encoding="utf-8")]
     assert [r["outcome"] for r in rows] == ["parked-over-cap"] * 2
     assert rows[0]["task_id"] != rows[1]["task_id"]
+
+
+def test_seat_error_journals_review_error_not_covered(tmp_path, monkeypatch):
+    # A planned seat raising is NOT a completed cross-family review: the journal row must
+    # say review_error (an uncovered outcome — the gate blocks it, the frontier retries it),
+    # never "audited". Real review core; only the seat call itself is mocked to raise.
+    monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "commit_reviews.jsonl"))
+    monkeypatch.setattr(commit_hook, "ARTIFACTS", str(tmp_path / "artifacts"))
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
+    monkeypatch.setattr(review_core, "FINDINGS", str(tmp_path / "findings.jsonl"))
+    monkeypatch.setattr(review_core, "AUDITS_DIR", str(tmp_path / "audits"))
+    monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
+    monkeypatch.setattr(stream, "emit", lambda *a, **k: None)
+    clean = {"bug_found": False, "location": None, "defect_type": None,
+             "defect_subject": None, "mechanism": None, "confidence": "high"}
+
+    def flaky_seat(seat, packet, task_id, config, repo=None):
+        if seat == "mini":
+            raise RuntimeError("API down")
+        return {"seat": seat, "model": "fake-" + seat, "parsed": dict(clean),
+                "in_tokens": 1, "out_tokens": 1, "cost_est_usd": 0.0}
+
+    monkeypatch.setattr(seats, "run_seat", flaky_seat)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
+    cfg = {"ignore_exts": [".md"], "gemini_enabled": True, "daily_cap_usd": 3.0,
+           "singleton_escalation_enabled": True,
+           "packet_caps": {"change_chars": 40000},
+           "seats": {"mini": {"family": "openai", "tier": "standard"},
+                     "gemini": {"family": "google", "tier": "standard"}}, "repos": {}}
+    out = commit_hook.review_commit(d, sha, cfg)
+    assert out["status"] == "review_error"
+    row = json.loads(open(tmp_path / "commit_reviews.jsonl",
+                          encoding="utf-8").read().splitlines()[0])
+    assert row["outcome"] == "review_error"
+    # review_error must NOT cover: the sha stays on the frontier / blocks the gate
+    assert commit_hook.reviewed_patch_ids(common.repo_root(d)) == set()
+
+
+def test_fresh_claim_prevents_review_stale_claim_does_not(tmp_path, monkeypatch):
+    # Two concurrent triggers (two sessions, or trigger + push sweep) must not both spend
+    # on one (repo_root, patch_id): a FRESH claim file makes the second caller skip; a
+    # claim older than CLAIM_STALE_S is a crash leftover and is broken, not honored.
+    calls = []
+    _isolate(tmp_path, monkeypatch, calls)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
+    pid = commit_hook.patch_id(d, sha)
+    claim = commit_hook._claim_path(common.repo_root(d), pid)
+    os.makedirs(os.path.dirname(claim), exist_ok=True)
+    open(claim, "w").close()                               # a concurrent reviewer holds it
+    assert commit_hook.review_commit(d, sha, CFG) is None  # skip: no review…
+    assert calls == []
+    assert not os.path.exists(tmp_path / "commit_reviews.jsonl")  # …and no journal row
+    assert os.path.exists(claim)                           # the holder's claim is untouched
+    old = time.time() - commit_hook.CLAIM_STALE_S - 1
+    os.utime(claim, (old, old))                            # crash leftover, not a live reviewer
+    out = commit_hook.review_commit(d, sha, CFG)
+    assert out is not None and len(calls) == 1             # stale claim broken, review ran
+    assert not os.path.exists(claim)                       # and released afterwards
+
+
+def test_task_id_carries_pid_and_stays_distinct_under_frozen_clock(tmp_path, monkeypatch):
+    # Two PROCESSES sharing one engine tree can hit the same millisecond; the counter alone
+    # only guards within one process's view of the journal. task_id carries os.getpid() so
+    # concurrent processes cannot mint the same id, and the counter still disambiguates
+    # same-process retries under a frozen clock.
+    monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "cr.jsonl"))
+    monkeypatch.setattr(commit_hook.time, "time", lambda: 1756400000.0)
+    sha = "a" * 40
+    t1 = commit_hook._new_task_id(sha)
+    assert f"_{os.getpid()}" in t1
+    with open(tmp_path / "cr.jsonl", "w", encoding="utf-8") as f:
+        f.write(json.dumps({"task_id": t1}) + "\n")
+    t2 = commit_hook._new_task_id(sha)
+    assert t2 != t1 and f"_{os.getpid()}" in t2
 
 
 def test_drain_queue_passes_commit_source_through(tmp_path, monkeypatch):

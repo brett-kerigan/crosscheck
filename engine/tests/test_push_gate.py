@@ -16,6 +16,7 @@ import common  # noqa: E402
 import push_gate  # noqa: E402
 import resolve  # noqa: E402
 import routing  # noqa: E402
+import stream  # noqa: E402
 from test_commit_collect import CFG, _commit, _git, _repo  # noqa: E402
 
 Z40 = "0" * 40
@@ -26,6 +27,7 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(resolve, "OVERRIDES", str(tmp_path / "overrides.jsonl"))
     monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "commit_reviews.jsonl"))
     monkeypatch.setattr(commit_hook, "ARTIFACTS", str(tmp_path / "artifacts"))
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
     monkeypatch.setattr(push_gate, "ATTESTATIONS", str(tmp_path / "push_attestations.jsonl"))
 
 
@@ -127,8 +129,14 @@ def test_new_branch_and_update_ranges(tmp_path, monkeypatch):
     _git(d, "checkout", "-qb", "feature")
     s2 = _commit(d, "b.py", "y = 2\n", "feat")
     swept = []
-    monkeypatch.setattr(commit_hook, "review_commit",
-                        lambda cwd, s, config, reviewed=None: swept.append(s))
+
+    # The fake completes each review (a covered outcome): since the uncovered-blocks fix,
+    # a fake returning None without journal coverage would itself block the push.
+    def fake_review_commit(cwd, s, config, reviewed=None):
+        swept.append(s)
+        return {"status": "audited", "n_flagged": 0}
+
+    monkeypatch.setattr(commit_hook, "review_commit", fake_review_commit)
     # new branch: remote sha all zeros -> rev-list local --not --remotes
     code, _ = push_gate.decide([f"refs/heads/feature {s2} refs/heads/feature {Z40}"], d, CFG)
     assert code == 0 and swept == [s2]  # the already-pushed base commit is not in range
@@ -190,6 +198,57 @@ def test_sweep_parked_over_cap_blocks_until_override(tmp_path, monkeypatch):
     ov = resolve.add_override(root, "outage — pushing with the review parked")
     code2, msg2 = push_gate.decide([_line(sha)], d, CFG)
     assert code2 == 0 and ov["override_id"] in msg2
+
+
+# --- (h) the gate never silently passes: every outgoing sha must be covered --------------
+
+def test_shadow_repo_blocks_naming_shadow_instead_of_attesting(tmp_path, monkeypatch):
+    # QA round 3 blocker: gate installed while the repo was live, repo later flipped to
+    # shadow. The sweep's review returns {"status": "shadow"} (seats never run) and the
+    # journal row is not a covered outcome — decide() must BLOCK naming shadow as the
+    # cause, never attest an unreviewed push.
+    _isolate(tmp_path, monkeypatch)
+    monkeypatch.setattr(stream, "emit", lambda *a, **k: None)  # hermetic: no stream writes
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
+    shadow_cfg = {**CFG, "shadow": True, "repos": {}}
+    code, msg = push_gate.decide([_line(sha)], d, shadow_cfg)
+    assert code == 1 and "shadow" in msg
+    assert not os.path.exists(push_gate.ATTESTATIONS)  # no attestation for a blocked push
+
+
+def test_review_error_outcome_blocks_naming_reviewer_error(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
+    monkeypatch.setattr(commit_hook, "review_commit",
+                        lambda cwd, s, config, reviewed=None: {"status": "review_error"})
+    code, msg = push_gate.decide([_line(sha)], d, CFG)
+    assert code == 1 and "reviewer error" in msg
+    assert not os.path.exists(push_gate.ATTESTATIONS)
+
+
+def test_any_uncovered_outcome_blocks_with_named_cause(tmp_path, monkeypatch):
+    # Uncovered is uncovered: even an outcome the cause table has never heard of blocks.
+    for outcome, needle in [("no-audit-planned", "no review"),
+                            ("weird-future-status", "no completed review")]:
+        _isolate(tmp_path, monkeypatch)
+        d = _repo(tmp_path / outcome); sha = _commit(d, "a.py", "x = 1\n", "root")
+        monkeypatch.setattr(commit_hook, "review_commit",
+                            lambda cwd, s, config, reviewed=None, o=outcome: {"status": o})
+        code, msg = push_gate.decide([_line(sha)], d, CFG)
+        assert code == 1 and needle in msg, (outcome, msg)
+
+
+def test_override_lifts_an_uncovered_block_too(tmp_path, monkeypatch):
+    # The override is THE bypass: it must lift the uncovered-commit block the same way it
+    # lifts the open-findings and cap blocks (its own block message names it as the remedy).
+    _isolate(tmp_path, monkeypatch)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
+    root = common.repo_root(d)
+    monkeypatch.setattr(commit_hook, "review_commit",
+                        lambda cwd, s, config, reviewed=None: {"status": "review_error"})
+    ov = resolve.add_override(root, "reviewer outage — pushing anyway")
+    code, msg = push_gate.decide([_line(sha)], d, CFG)
+    assert code == 0 and ov["override_id"] in msg
 
 
 def test_previously_parked_sha_is_retried_and_success_unblocks(tmp_path, monkeypatch):

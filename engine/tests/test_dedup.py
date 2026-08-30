@@ -48,6 +48,7 @@ def _isolate(tmp_path, monkeypatch, location=LOC, mechanism=MECH):
     monkeypatch.setattr(resolve, "FINDINGS", p)
     monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "commit_reviews.jsonl"))
     monkeypatch.setattr(commit_hook, "ARTIFACTS", str(tmp_path / "artifacts"))
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
     monkeypatch.setattr(review_core, "review", _flagging_review(p, location, mechanism))
     return p
 

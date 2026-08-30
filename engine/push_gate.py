@@ -28,6 +28,18 @@ def _range_shas(cwd, local_sha, remote_sha):
     return [s for s in out.splitlines() if s.strip()]
 
 
+# Human cause line per uncovered outcome. ANY outcome outside COVERED_OUTCOMES — this
+# table's rows and anything it has never heard of — blocks: uncovered is uncovered.
+_UNCOVERED_CAUSE = {
+    "parked-over-cap": ("daily cap reached before its review completed — raise cap_usd "
+                        "for this repo or wait for spend to reset"),
+    "shadow": ("repo is in shadow mode — reviews are logged but never run there; "
+               "un-shadow the repo (or uninstall the gate)"),
+    "no-audit-planned": "routing plans no reviewer seats for it — no review exists",
+    "review_error": "reviewer error/offline — the review did not complete",
+}
+
+
 def decide(lines, cwd, config):
     root = common.repo_root(cwd)
     shas = []
@@ -40,29 +52,36 @@ def decide(lines, cwd, config):
             continue  # deletion: nothing new ships
         shas += _range_shas(cwd, local_sha, remote_sha)
     reviewed = commit_hook.reviewed_patch_ids(root)
-    parked = False
+    swept = {}
     for sha in shas:  # sweep stragglers synchronously — the gate is the guarantee
         out = commit_hook.review_commit(cwd, sha, config, reviewed=reviewed)
         if out is None:
-            continue
-        status = out.get("status")
-        if status in commit_hook.COVERED_OUTCOMES:
+            continue  # review_commit's contract: None means the patch-id is already covered
+        swept[sha] = out.get("status")
+        if swept[sha] in commit_hook.COVERED_OUTCOMES:
             reviewed.add(commit_hook.patch_id(cwd, sha))  # dedupe within this push
-        elif status == "parked-over-cap":
-            # Cap detection is THE SWEEP'S OWN outcome, not a journal scan: parked rows
-            # never cover, so this sweep just retried every previously-parked sha in
-            # range — a still-parked one blocks NOW; a successful retry unblocks with
-            # no human action (a stale journal row can no longer block forever).
-            parked = True
+    # The gate never silently passes: AFTER the sweep, recompute coverage for EVERY
+    # outgoing sha. Coverage = the journal's success rows at entry plus this sweep's own
+    # success outcomes (review_commit journals before returning, so the two agree).
+    # Anything else — shadow, no-audit-planned, reviewer error, parked, an in-flight
+    # concurrent claim — leaves the sha uncovered and blocks with its cause named.
+    uncovered = [(sha, swept.get(sha)) for sha in shas
+                 if commit_hook.patch_id(cwd, sha) not in reviewed]
     open_rows = [r for r in resolve._load()
                  if r.get("status") == "open" and r.get("repo_root") == root]
     # The override is THE bypass (single-use, reason on record): consumed once per push,
-    # it lifts every block cause its own block messages name — the cap block included.
-    override = resolve.consume_override(root) if (parked or open_rows) else None
-    if parked and not override:
-        return 1, ("crosscheck gate: push blocked — daily cap reached before review "
-                   "completed. Raise cap_usd for this repo or record an override:\n"
-                   f"  python engine/resolve.py override {root} \"<reason>\"")
+    # it lifts every block cause its own block messages name — uncovered commits included.
+    override = resolve.consume_override(root) if (uncovered or open_rows) else None
+    if uncovered and not override:
+        head = (f"crosscheck gate: push blocked — {len(uncovered)} commit(s) in {root} "
+                "lack a completed review:")
+        rows = "\n".join(
+            f"  {sha[:12]} — " + _UNCOVERED_CAUSE.get(
+                status, f"no completed review on record (outcome: {status or 'none'})")
+            for sha, status in uncovered)
+        acts = ("\nnext:\n  fix the named cause and push again, or record an override:\n"
+                f"  python engine/resolve.py override {root} \"<reason>\"")
+        return 1, head + "\n" + rows + acts
     if open_rows and not override:
         head = (f"crosscheck gate: push blocked — {len(open_rows)} unresolved "
                 f"convergent finding(s) in {root}")

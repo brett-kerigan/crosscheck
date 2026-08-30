@@ -175,6 +175,32 @@ def test_park_path_keeps_commit_identity_in_queue_record(tmp_path, monkeypatch):
     assert set(job2) == {"task", "artifact", "source"} and job2["source"] is None
 
 
+def test_outcome_carries_seat_health_data_per_turn_behavior_unchanged(tmp_path, monkeypatch):
+    # One planned seat errors: the outcome REPORTS it (n_errors / n_parsed — data, not a
+    # behavior flag). Status stays "audited" and nothing raises: the per-turn caller
+    # ignores the health data; only the commit adapter journals review_error from it.
+    clean = {"bug_found": False, "location": None, "defect_type": None,
+             "defect_subject": None, "mechanism": None, "confidence": "high"}
+
+    def flaky_seat(seat, packet, task_id, config, repo=None):
+        if seat == "mini":
+            raise RuntimeError("API down")
+        return {"seat": seat, "model": "fake-" + seat, "parsed": dict(clean),
+                "in_tokens": 1, "out_tokens": 1, "cost_est_usd": 0.0}
+
+    monkeypatch.setattr(seats, "run_seat", flaky_seat)
+    monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
+    monkeypatch.setattr(review_core, "FINDINGS", str(tmp_path / "findings.jsonl"))
+    monkeypatch.setattr(review_core, "AUDITS_DIR", str(tmp_path / "audits"))
+    out = review_core.review(_task(tmp_path), ARTIFACT, _config())
+    assert out["status"] == "audited"  # per-turn semantics unchanged: no reclass, no raise
+    assert out["n_runs"] == 2 and out["n_errors"] == 1 and out["n_parsed"] == 1
+    # and a fully healthy review reports zero errors with every verdict parsed
+    monkeypatch.setattr(seats, "run_seat", _fake_seats([]))
+    out2 = review_core.review(dict(_task(tmp_path), task_id="t_eq9"), ARTIFACT, _config())
+    assert out2["n_errors"] == 0 and out2["n_parsed"] == out2["n_runs"]
+
+
 def test_stop_hook_audit_delegates(monkeypatch):
     # Behavioral, not identity: audit() must actually CALL review_core.review with its own
     # args (no source) and return its value — __wrapped__ alone can't prove the call happens.

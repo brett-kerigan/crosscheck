@@ -10,6 +10,8 @@ import common, install_gate, resolve, routing, review_core, seats, stream  # noq
 COMMIT_REVIEWS = os.path.join(BASE_DIR, "commit_reviews.jsonl")
 ARTIFACTS = os.path.join(BASE_DIR, "artifacts")
 HEALTH = os.path.join(BASE_DIR, "health.json")
+CLAIMS = os.path.join(BASE_DIR, "state", "claims")
+CLAIM_STALE_S = 15 * 60  # a claim this old is a crash leftover, not a live reviewer
 _git = common.git
 
 
@@ -190,9 +192,11 @@ def reviewed_patch_ids(repo_root):
 
 
 def _new_task_id(sha):
-    """ms-epoch + collision counter (resolve.add_override's id pattern). A parked commit
-    is retried later; its retry must never reuse the first attempt's task_id — task_id
-    names the persisted artifact, audit json, and queue record."""
+    """ms-epoch + os.getpid() + collision counter (resolve.add_override's id pattern,
+    widened for round-2 #9). A parked commit is retried later; its retry must never reuse
+    the first attempt's task_id — task_id names the persisted artifact, audit json, and
+    queue record. The pid guards ACROSS processes (two triggers sharing one engine tree
+    in the same millisecond); the counter still disambiguates same-process retries."""
     taken = set()
     if os.path.isfile(COMMIT_REVIEWS):
         with open(COMMIT_REVIEWS, encoding="utf-8") as f:
@@ -201,10 +205,55 @@ def _new_task_id(sha):
                     taken.add(json.loads(line).get("task_id"))
                 except Exception:
                     continue
-    tid, n = f"c_{sha[:10]}_{int(time.time() * 1000)}", 1
+    base = f"c_{sha[:10]}_{int(time.time() * 1000)}_{os.getpid()}"
+    tid, n = base, 1
     while tid in taken:  # same sha re-reviewed in one millisecond still gets a fresh id
-        tid, n = f"c_{sha[:10]}_{int(time.time() * 1000)}_{n}", n + 1
+        tid, n = f"{base}_{n}", n + 1
     return tid
+
+
+def _claim_path(repo_root, pid):
+    key = hashlib.sha256(f"{repo_root}\0{pid}".encode("utf-8")).hexdigest()[:32]
+    return os.path.join(CLAIMS, key + ".claim")
+
+
+def _claim(repo_root, pid):
+    """Exclusive in-flight claim on (repo_root, patch_id) — round-2 #9 closure. Two
+    concurrent triggers (two sessions' Stop hooks, or a trigger racing the push sweep)
+    must not both spend seats on one patch: O_CREAT|O_EXCL is the atomic arbiter. Returns
+    the claim fd, or None when a live concurrent reviewer holds it (caller skips — the
+    journal, not the claim, is coverage, so the frontier/gate naturally re-checks). A
+    claim older than CLAIM_STALE_S is a crash leftover and is broken, not honored."""
+    path = _claim_path(repo_root, pid)
+    os.makedirs(CLAIMS, exist_ok=True)
+    for _ in range(2):  # second attempt only after breaking a stale claim
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(path) > CLAIM_STALE_S:
+                    os.unlink(path)  # crash leftover: break it and take the claim
+                    continue
+            except OSError:
+                pass  # raced with the holder releasing it — treat as held
+            return None
+        try:
+            os.write(fd, f"{os.getpid()} {time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode())
+        except OSError:
+            pass  # claim content is debug info only; the file's existence is the claim
+        return fd
+    return None
+
+
+def _release_claim(fd, repo_root, pid):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    try:
+        os.unlink(_claim_path(repo_root, pid))
+    except OSError:
+        pass
 
 
 def _mark_commit_duplicates(task_id, repo_root):
@@ -233,32 +282,48 @@ def _mark_commit_duplicates(task_id, repo_root):
 
 
 def review_commit(cwd, sha, config, reviewed=None):
+    root = common.repo_root(cwd)
     pid = patch_id(cwd, sha)
-    if pid in (reviewed if reviewed is not None
-               else reviewed_patch_ids(common.repo_root(cwd))):
+    if pid in (reviewed if reviewed is not None else reviewed_patch_ids(root)):
         return None
-    msg = _git(cwd, "log", "-1", "--format=%B", sha).strip()
-    task_id = _new_task_id(sha)
-    artifact, changed = collect_commit_artifact(cwd, sha, config)
-    task = {"task_id": task_id, "cwd": cwd, "prompt": msg, "session_id": "commit",
-            "task_type": routing.derive_task_type(msg, changed, cwd, config)}
-    outcome = {"status": "skipped-no-artifact"}
-    if artifact:
-        os.makedirs(ARTIFACTS, exist_ok=True)
-        art_path = os.path.join(ARTIFACTS, task_id + ".diff")
-        with open(art_path, "w", encoding="utf-8") as f:
-            f.write(artifact)
-        outcome = review_core.review(task, artifact, config,
-                                     source={"trigger": "commit", "commit": sha,
-                                             "patch_id": pid, "artifact_path": art_path})
-        if outcome.get("n_flagged"):
-            _mark_commit_duplicates(task_id, common.repo_root(cwd))
-    with open(COMMIT_REVIEWS, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"patch_id": pid, "sha": sha, "task_id": task_id,
-                            "repo_root": common.repo_root(cwd),
-                            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-                            "outcome": outcome.get("status")}, ensure_ascii=False) + "\n")
-    return outcome
+    claim_fd = _claim(root, pid)
+    if claim_fd is None:
+        return None  # a concurrent reviewer holds this (repo_root, patch_id): skip, don't double-spend
+    try:
+        msg = _git(cwd, "log", "-1", "--format=%B", sha).strip()
+        task_id = _new_task_id(sha)
+        artifact, changed = collect_commit_artifact(cwd, sha, config)
+        task = {"task_id": task_id, "cwd": cwd, "prompt": msg, "session_id": "commit",
+                "task_type": routing.derive_task_type(msg, changed, cwd, config)}
+        outcome = {"status": "skipped-no-artifact"}
+        if artifact:
+            os.makedirs(ARTIFACTS, exist_ok=True)
+            art_path = os.path.join(ARTIFACTS, task_id + ".diff")
+            with open(art_path, "w", encoding="utf-8") as f:
+                f.write(artifact)
+            outcome = review_core.review(task, artifact, config,
+                                         source={"trigger": "commit", "commit": sha,
+                                                 "patch_id": pid, "artifact_path": art_path})
+            if (outcome.get("status") == "audited"
+                    and (outcome.get("n_errors", 0)
+                         or outcome.get("n_parsed", outcome.get("n_runs", 0))
+                         < outcome.get("n_runs", 0))):
+                # A planned seat errored or returned no parseable verdict: that is NOT a
+                # completed cross-family review, and it must never cover the patch-id.
+                # Journal review_error (uncovered) so the frontier/sweep retries and the
+                # gate blocks with the cause named. Per-turn callers keep the plain
+                # "audited" outcome — the reclassification is the commit adapter's alone.
+                outcome = dict(outcome, status="review_error")
+            if outcome.get("n_flagged"):
+                _mark_commit_duplicates(task_id, root)
+        with open(COMMIT_REVIEWS, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"patch_id": pid, "sha": sha, "task_id": task_id,
+                                "repo_root": root,
+                                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "outcome": outcome.get("status")}, ensure_ascii=False) + "\n")
+        return outcome
+    finally:
+        _release_claim(claim_fd, root, pid)
 
 
 def run_frontier(cwd, config, cap=50):

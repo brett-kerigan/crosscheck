@@ -171,6 +171,12 @@ def review(task, artifact, config, source=None):
         stream.emit("DECISION", f"{n_claims} reviewer(s) flagged a bug but they did NOT independently "
                     f"agree on the same defect → no flag raised")
     stream.emit("SPEND", f"today (live, {repo}): ${seats.todays_spend('live', repo):.2f} / ${cap:.2f} cap")
+    # n_errors / n_parsed are seat-health DATA, not a behavior flag (R1 discipline): the
+    # core never branches on them and per-turn callers ignore them. The commit adapter
+    # reads them to journal review_error — a review with an errored or verdict-less seat
+    # is not a completed cross-family review and must never count as push coverage.
     return {"status": "audited", "n_runs": len(results),
             "n_bug_claims": sum(1 for r in results if (r.get("parsed") or {}).get("bug_found")),
-            "n_flagged": len(flagged), "truncated": truncated, "singleton_escalated": escalated}
+            "n_flagged": len(flagged), "truncated": truncated, "singleton_escalated": escalated,
+            "n_errors": sum(1 for r in results if r.get("error")),
+            "n_parsed": sum(1 for r in results if r.get("parsed") is not None)}
