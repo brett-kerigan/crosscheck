@@ -269,10 +269,19 @@ def run_frontier(cwd, config, cap=50):
     pending = [s for s in _git(cwd, "rev-list", "HEAD", "--not", "--remotes",
                                "--reverse").splitlines()
                if s.strip() and patch_id(cwd, s) not in reviewed][:cap]
+    ran = False
     for sha in pending:
         out = review_commit(cwd, sha, config, reviewed=reviewed)
-        if out is not None and out.get("status") in COVERED_OUTCOMES:
-            reviewed.add(patch_id(cwd, sha))
+        if out is not None:
+            ran = True
+            if out.get("status") in COVERED_OUTCOMES:
+                reviewed.add(patch_id(cwd, sha))
+    if ran:
+        try:  # same contract as resolve._rerender: the view's absence or failure
+            import findings_view  # never degrades the observer (exit 0, no output)
+            findings_view.render()
+        except Exception:
+            pass
     return len(pending)
 
 

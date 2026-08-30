@@ -187,5 +187,8 @@ def test_render_called_on_each_successful_mutation_only(tmp_path, monkeypatch):
 
 def test_missing_findings_view_is_completely_silent(tmp_path, monkeypatch):
     _findings(tmp_path, monkeypatch)
-    monkeypatch.delitem(sys.modules, "findings_view", raising=False)
+    # None in sys.modules makes `import findings_view` raise — the real module exists
+    # now (Task 9), so absence must be simulated, not just un-cached (a bare delitem
+    # would re-import the real renderer and write the real findings.html mid-test).
+    monkeypatch.setitem(sys.modules, "findings_view", None)
     assert resolve.resolve("f_1", "resolved") is True  # no raise, no output
