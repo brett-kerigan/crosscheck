@@ -30,21 +30,7 @@ def _append(path, rec):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def _strip_ignored_sections(diff, ignore_exts):
-    """Drop whole per-file sections of a unified diff whose TARGET path has an ignored extension, so
-    e.g. .md hunks never reach the reviewers (config `ignore_exts`). No regex — keyed on the
-    'diff --git a/<path> b/<path>' section headers."""
-    if not diff or not ignore_exts:
-        return diff
-    out, keep = [], True
-    for line in diff.splitlines(keepends=True):
-        if line.startswith("diff --git "):
-            parts = line.rstrip("\n").split(" b/", 1)
-            path = parts[1] if len(parts) == 2 else ""
-            keep = os.path.splitext(path)[1].lower() not in ignore_exts
-        if keep:
-            out.append(line)
-    return "".join(out)
+_strip_ignored_sections = common.strip_ignored_sections
 
 
 def collect_artifact(cwd, pre_head, pre_content, config=None):
