@@ -1,0 +1,187 @@
+"""Fail-closed pre-push gate: stdin line parsing (update, new branch, deletion),
+synchronous straggler sweep before deciding, one open set per repo, cap-block cause,
+recorded single-use override, attestation rows, internal error => exit 1.
+review_commit is mocked or patch-id-skipped — no seats, no spend."""
+import io
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import commit_hook  # noqa: E402
+import common  # noqa: E402
+import push_gate  # noqa: E402
+import resolve  # noqa: E402
+import routing  # noqa: E402
+from test_commit_collect import CFG, _commit, _git, _repo  # noqa: E402
+
+Z40 = "0" * 40
+
+
+def _isolate(tmp_path, monkeypatch):
+    monkeypatch.setattr(resolve, "FINDINGS", str(tmp_path / "findings.jsonl"))
+    monkeypatch.setattr(resolve, "OVERRIDES", str(tmp_path / "overrides.jsonl"))
+    monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "commit_reviews.jsonl"))
+    monkeypatch.setattr(commit_hook, "ARTIFACTS", str(tmp_path / "artifacts"))
+    monkeypatch.setattr(push_gate, "ATTESTATIONS", str(tmp_path / "push_attestations.jsonl"))
+
+
+def _journal(d, sha, outcome="audited"):
+    row = {"patch_id": commit_hook.patch_id(d, sha), "sha": sha, "task_id": "t_j",
+           "repo_root": common.repo_root(d), "ts": "2026-08-29 10:00:00", "outcome": outcome}
+    with open(commit_hook.COMMIT_REVIEWS, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _seed_finding(repo_root, fid="f_1", status="open"):
+    row = {"finding_id": fid, "status": status, "repo_root": repo_root,
+           "location": "a.py :: line 3", "mechanism": "off-by-one loop bound"}
+    with open(resolve.FINDINGS, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _line(sha, remote_sha=Z40, ref="refs/heads/main"):
+    return f"{ref} {sha} {ref} {remote_sha}"
+
+
+# --- (a) open finding blocks with the id and all three next actions ----------------------
+
+def test_open_finding_blocks_with_id_and_all_three_commands(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
+    _journal(d, sha)
+    root = common.repo_root(d)
+    _seed_finding(root)
+    code, msg = push_gate.decide([_line(sha)], d, CFG)
+    assert code == 1
+    assert "push blocked" in msg and "f_1" in msg
+    assert "findings.html" in msg                    # next action 1: read the page
+    assert "resolve.py <finding_id>" in msg          # next action 2: resolve / wontfix
+    assert f"resolve.py override {root}" in msg      # next action 3: recorded override
+
+
+# --- (b) clean reviewed range passes and attests -----------------------------------------
+
+def test_clean_reviewed_range_passes_and_attests(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
+    _journal(d, sha)
+    root = common.repo_root(d)
+    _seed_finding(root, fid="f_done", status="resolved")  # non-open never blocks
+    _seed_finding("/somewhere/else", fid="f_other")       # another repo's open never blocks
+    code, msg = push_gate.decide([_line(sha)], d, CFG)
+    assert code == 0 and "push allowed" in msg
+    att = json.loads(open(push_gate.ATTESTATIONS, encoding="utf-8").read().splitlines()[0])
+    assert att["repo_root"] == root and att["n_commits"] == 1
+    assert att["override_id"] is None and att["ts"]
+
+
+# --- (c) unreviewed commits are swept synchronously, before deciding ---------------------
+
+def test_unreviewed_commits_swept_synchronously_before_deciding(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    d = _repo(tmp_path)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    s2 = _commit(d, "b.py", "y = 2\n", "two")
+    _journal(d, s1)  # s1 already reviewed; s2 is the straggler
+    swept = []
+
+    def fake_review_commit(cwd, sha, config, reviewed=None):
+        swept.append(sha)
+        if commit_hook.patch_id(cwd, sha) in (reviewed or set()):
+            return None
+        _seed_finding(common.repo_root(cwd), fid="f_swept")  # the sweep finds a bug
+        return {"status": "audited", "n_flagged": 1}
+
+    monkeypatch.setattr(commit_hook, "review_commit", fake_review_commit)
+    code, msg = push_gate.decide([_line(s2)], d, CFG)
+    assert s2 in swept                     # straggler reviewed now, synchronously
+    assert code == 1 and "f_swept" in msg  # and its finding decides THIS push
+
+
+# --- (d) line parsing: deletions skipped; new-branch and update ranges -------------------
+
+def test_deletion_lines_are_skipped(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
+    swept = []
+    monkeypatch.setattr(commit_hook, "review_commit",
+                        lambda cwd, s, config, reviewed=None: swept.append(s))
+    code, _ = push_gate.decide([f"refs/heads/gone {Z40} refs/heads/gone {sha}"], d, CFG)
+    assert code == 0 and swept == []
+    att = json.loads(open(push_gate.ATTESTATIONS, encoding="utf-8").read().splitlines()[0])
+    assert att["n_commits"] == 0
+
+
+def test_new_branch_and_update_ranges(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    d = _repo(tmp_path)
+    s1 = _commit(d, "a.py", "x = 1\n", "pushed")
+    remote = str(tmp_path / "origin.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True, capture_output=True)
+    _git(d, "remote", "add", "origin", remote)
+    _git(d, "push", "-q", "origin", "main")
+    _git(d, "checkout", "-qb", "feature")
+    s2 = _commit(d, "b.py", "y = 2\n", "feat")
+    swept = []
+    monkeypatch.setattr(commit_hook, "review_commit",
+                        lambda cwd, s, config, reviewed=None: swept.append(s))
+    # new branch: remote sha all zeros -> rev-list local --not --remotes
+    code, _ = push_gate.decide([f"refs/heads/feature {s2} refs/heads/feature {Z40}"], d, CFG)
+    assert code == 0 and swept == [s2]  # the already-pushed base commit is not in range
+    swept.clear()
+    # update: real remote sha -> rev-list remote..local
+    code, _ = push_gate.decide([f"refs/heads/main {s2} refs/heads/main {s1}"], d, CFG)
+    assert code == 0 and swept == [s2]
+
+
+# --- (e) override: consumed exactly once, recorded in the attestation --------------------
+
+def test_override_consumed_exactly_once(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
+    _journal(d, sha)
+    root = common.repo_root(d)
+    _seed_finding(root)
+    ov = resolve.add_override(root, "hotfix outage push")
+    code, msg = push_gate.decide([_line(sha)], d, CFG)
+    assert code == 0 and ov["override_id"] in msg
+    att = json.loads(open(push_gate.ATTESTATIONS, encoding="utf-8").read().splitlines()[-1])
+    assert att["override_id"] == ov["override_id"]
+    code2, msg2 = push_gate.decide([_line(sha)], d, CFG)  # single-use: already consumed
+    assert code2 == 1 and "f_1" in msg2
+
+
+# --- (f) internal error => exit 1, fail closed -------------------------------------------
+
+def test_main_fail_closed_on_internal_error(monkeypatch, capsys):
+    monkeypatch.setattr(routing, "load_config", lambda: {})
+
+    def boom(lines, cwd, config):
+        raise RuntimeError("registry corrupt")
+
+    monkeypatch.setattr(push_gate, "decide", boom)
+    monkeypatch.setattr(sys, "stdin",
+                        io.StringIO(f"refs/heads/main {'a' * 40} refs/heads/main {Z40}\n"))
+    with pytest.raises(SystemExit) as ei:
+        push_gate.main()
+    assert ei.value.code == 1
+    assert "gate error (fail closed)" in capsys.readouterr().err
+
+
+# --- (g) reviewed-but-parked blocks with the cap cause named -----------------------------
+
+def test_reviewed_but_parked_blocks_until_override(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
+    _journal(d, sha, outcome="parked-over-cap")
+    root = common.repo_root(d)
+    code, msg = push_gate.decide([_line(sha)], d, CFG)
+    assert code == 1 and "cap" in msg and f"override {root}" in msg
+    # the block message's own remedy must work: a recorded override lifts THIS block too
+    ov = resolve.add_override(root, "outage — pushing with the review parked")
+    code2, msg2 = push_gate.decide([_line(sha)], d, CFG)
+    assert code2 == 0 and ov["override_id"] in msg2
