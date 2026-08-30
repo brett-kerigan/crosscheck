@@ -1,21 +1,148 @@
-"""Mark a Crosscheck finding resolved (default) or wontfix.
+"""Crosscheck — the findings file's sole mutator, as a library and a CLI.
 
 usage: resolve.py <finding_id> [wontfix <reason...>]
-wontfix REQUIRES a logged reason — dismissal by the busiest node is
-the classic alarm-fatigue death path, and an unlogged dismissal is invisible to the periodic
-blind re-sample. Plain resolution takes an optional reason.
+       resolve.py override <repo_root> <reason...>
+
+wontfix and override REQUIRE a logged reason — dismissal by the busiest node is the classic
+alarm-fatigue death path, and an unlogged dismissal is invisible to the periodic blind
+re-sample. Plain resolution takes an optional reason.
+
+Every write is atomic (tmp + os.replace) under an advisory cross-process lock, and every
+successful mutation regenerates findings.html when the renderer exists — the view's absence
+or failure never blocks a resolution.
 """
 import json
 import os
 import sys
 import time
 
-FINDINGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "findings.jsonl")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FINDINGS = os.path.join(BASE_DIR, "findings.jsonl")
+OVERRIDES = os.path.join(BASE_DIR, "overrides.jsonl")
+LOCK_TIMEOUT_S = 2.0  # give a concurrent writer this long, then fail loudly
+STALE_LOCK_S = 60.0  # a lock this old is a crash leftover, not a live writer
+
+
+def _load(path=None):
+    rows = []
+    p = path or FINDINGS
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    return rows
+
+
+def _acquire_lock(p):
+    lock = p + ".lock"
+    deadline = time.time() + LOCK_TIMEOUT_S
+    while True:
+        try:
+            return os.open(lock, os.O_CREAT | os.O_EXCL)
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lock) > STALE_LOCK_S:
+                    os.unlink(lock)  # crash-stale: the holder is gone
+                    continue
+            except OSError:
+                pass  # raced with the holder releasing it — just retry the open
+            if time.time() >= deadline:
+                raise TimeoutError(f"could not acquire {lock} within {LOCK_TIMEOUT_S}s")
+            time.sleep(0.05)
+
+
+def _write(rows, path=None):
+    p = path or FINDINGS
+    fd = _acquire_lock(p)
+    try:
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        os.replace(tmp, p)
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(p + ".lock")
+        except OSError:
+            pass
+    _rerender()
+
+
+def _rerender():
+    try:
+        import findings_view
+        findings_view.render()
+    except Exception:
+        pass  # view is a renderer; its absence or failure never blocks a resolution
+
+
+def _mutate(fid, want_status, updates):
+    rows = _load()
+    hit = False
+    for r in rows:
+        if r.get("finding_id") == fid and r.get("status") == want_status:
+            r.update(updates)
+            hit = True
+    if hit:
+        _write(rows)
+    return hit
+
+
+def resolve(fid, status, reason=""):
+    return _mutate(fid, "open", {"status": status,
+                                 "resolved_ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                 "resolved_by": os.environ.get("USER", "unknown"),
+                                 **({"resolution_reason": reason[:500]} if reason else {})})
+
+
+def mark_duplicate(fid, dup_of):
+    return _mutate(fid, "open", {"status": "duplicate", "dup_of": dup_of})
+
+
+def add_override(repo_root, reason):
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValueError("override requires a reason")
+    rows = _load(OVERRIDES)
+    taken = {r.get("override_id") for r in rows}
+    oid, n = f"o_{int(time.time() * 1000)}", 1
+    while oid in taken:  # two adds in one millisecond still get distinct ids
+        oid, n = f"o_{int(time.time() * 1000)}_{n}", n + 1
+    row = {"override_id": oid, "repo_root": repo_root, "reason": reason[:500],
+           "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "consumed_ts": None}
+    rows.append(row)
+    _write(rows, OVERRIDES)
+    return row
+
+
+def consume_override(repo_root):
+    rows = _load(OVERRIDES)
+    for r in rows:  # file order is append order — the first hit is the oldest unconsumed
+        if r.get("repo_root") == repo_root and not r.get("consumed_ts"):
+            r["consumed_ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            _write(rows, OVERRIDES)
+            return r
+    return None
 
 
 def main():
     if len(sys.argv) < 2:
-        sys.exit("usage: resolve.py <finding_id> [wontfix <reason...>]")
+        sys.exit("usage: resolve.py <finding_id> [wontfix <reason...>]\n"
+                 "       resolve.py override <repo_root> <reason...>")
+    if sys.argv[1] == "override":
+        if len(sys.argv) < 3:
+            sys.exit("usage: resolve.py override <repo_root> <reason...>")
+        reason = " ".join(sys.argv[3:]).strip()
+        if not reason:
+            sys.exit("override requires a reason: resolve.py override <repo_root> "
+                     "<why this push must go out unreviewed>")
+        row = add_override(sys.argv[2], reason)
+        print(f"override {row['override_id']} recorded for {row['repo_root']} (single-use)")
+        return
     fid = sys.argv[1]
     if len(sys.argv) > 2 and sys.argv[2] == "wontfix":
         status, reason = "wontfix", " ".join(sys.argv[3:]).strip()
@@ -25,26 +152,8 @@ def main():
         status, reason = "resolved", " ".join(sys.argv[2:]).strip()
     if not os.path.exists(FINDINGS):
         sys.exit("no findings file yet — nothing to resolve")
-    rows = []
-    hit = False
-    with open(FINDINGS, encoding="utf-8") as f:
-        for line in f:
-            try:
-                r = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if r.get("finding_id") == fid and r.get("status") == "open":
-                r["status"] = status
-                r["resolved_ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                if reason:
-                    r["resolution_reason"] = reason[:500]
-                hit = True
-            rows.append(r)
-    if not hit:
+    if not resolve(fid, status, reason):
         sys.exit(f"no open finding {fid}")
-    with open(FINDINGS, "w", encoding="utf-8") as f:
-        for r in rows:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
     print(f"{fid} -> {status}")
 
 
