@@ -39,14 +39,21 @@ def decide(lines, cwd, config):
         if set(local_sha) == {"0"}:
             continue  # deletion: nothing new ships
         shas += _range_shas(cwd, local_sha, remote_sha)
-    reviewed = commit_hook.reviewed_patch_ids()
+    reviewed = commit_hook.reviewed_patch_ids(root)
+    parked = False
     for sha in shas:  # sweep stragglers synchronously — the gate is the guarantee
-        commit_hook.review_commit(cwd, sha, config, reviewed=reviewed)
-    journal = ([json.loads(line) for line in
-                open(commit_hook.COMMIT_REVIEWS, encoding="utf-8")]
-               if os.path.isfile(commit_hook.COMMIT_REVIEWS) else [])
-    parked = any(r.get("outcome") == "parked-over-cap" and r.get("repo_root") == root
-                 for r in journal)
+        out = commit_hook.review_commit(cwd, sha, config, reviewed=reviewed)
+        if out is None:
+            continue
+        status = out.get("status")
+        if status in commit_hook.COVERED_OUTCOMES:
+            reviewed.add(commit_hook.patch_id(cwd, sha))  # dedupe within this push
+        elif status == "parked-over-cap":
+            # Cap detection is THE SWEEP'S OWN outcome, not a journal scan: parked rows
+            # never cover, so this sweep just retried every previously-parked sha in
+            # range — a still-parked one blocks NOW; a successful retry unblocks with
+            # no human action (a stale journal row can no longer block forever).
+            parked = True
     open_rows = [r for r in resolve._load()
                  if r.get("status") == "open" and r.get("repo_root") == root]
     # The override is THE bypass (single-use, reason on record): consumed once per push,

@@ -167,16 +167,44 @@ def collect_commit_artifact(cwd, sha, config):
     return (artifact if artifact.strip() else None), changed
 
 
-def reviewed_patch_ids():
+COVERED_OUTCOMES = {"audited", "skipped-no-artifact"}  # success-only: these rows COVER
+
+
+def reviewed_patch_ids(repo_root):
+    """Covered patch-ids for ONE repo. Coverage is keyed (repo_root, patch_id) — the same
+    patch landed in another gated repo is a different shipping unit — and counts only
+    SUCCESS outcomes: a parked-over-cap or error row is a review that never happened, so
+    its patch-id stays uncovered and the frontier/sweep naturally retries it."""
     pids = set()
     if os.path.isfile(COMMIT_REVIEWS):
         with open(COMMIT_REVIEWS, encoding="utf-8") as f:
             for line in f:
                 try:
-                    pids.add(json.loads(line)["patch_id"])
+                    row = json.loads(line)
+                    if (row.get("repo_root") == repo_root
+                            and row.get("outcome") in COVERED_OUTCOMES):
+                        pids.add(row["patch_id"])
                 except Exception:
                     continue
     return pids
+
+
+def _new_task_id(sha):
+    """ms-epoch + collision counter (resolve.add_override's id pattern). A parked commit
+    is retried later; its retry must never reuse the first attempt's task_id — task_id
+    names the persisted artifact, audit json, and queue record."""
+    taken = set()
+    if os.path.isfile(COMMIT_REVIEWS):
+        with open(COMMIT_REVIEWS, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    taken.add(json.loads(line).get("task_id"))
+                except Exception:
+                    continue
+    tid, n = f"c_{sha[:10]}_{int(time.time() * 1000)}", 1
+    while tid in taken:  # same sha re-reviewed in one millisecond still gets a fresh id
+        tid, n = f"c_{sha[:10]}_{int(time.time() * 1000)}_{n}", n + 1
+    return tid
 
 
 def _mark_commit_duplicates(task_id, repo_root):
@@ -206,10 +234,11 @@ def _mark_commit_duplicates(task_id, repo_root):
 
 def review_commit(cwd, sha, config, reviewed=None):
     pid = patch_id(cwd, sha)
-    if pid in (reviewed if reviewed is not None else reviewed_patch_ids()):
+    if pid in (reviewed if reviewed is not None
+               else reviewed_patch_ids(common.repo_root(cwd))):
         return None
     msg = _git(cwd, "log", "-1", "--format=%B", sha).strip()
-    task_id = f"c_{sha[:10]}_{int(time.time())}"
+    task_id = _new_task_id(sha)
     artifact, changed = collect_commit_artifact(cwd, sha, config)
     task = {"task_id": task_id, "cwd": cwd, "prompt": msg, "session_id": "commit",
             "task_type": routing.derive_task_type(msg, changed, cwd, config)}
@@ -233,14 +262,18 @@ def review_commit(cwd, sha, config, reviewed=None):
 
 
 def run_frontier(cwd, config, cap=50):
-    shas = [s for s in _git(cwd, "rev-list", "HEAD", "--not", "--remotes",
-                            "--reverse").splitlines() if s.strip()][:cap]
-    reviewed = reviewed_patch_ids()
-    for sha in shas:
+    reviewed = reviewed_patch_ids(common.repo_root(cwd))
+    # Filter ALREADY-COVERED shas FIRST, then cap what remains: capping the raw frontier
+    # starves commit cap+1 forever once the cap oldest are covered (the window never
+    # advances past them, so fresh commits at the tip are never reviewed).
+    pending = [s for s in _git(cwd, "rev-list", "HEAD", "--not", "--remotes",
+                               "--reverse").splitlines()
+               if s.strip() and patch_id(cwd, s) not in reviewed][:cap]
+    for sha in pending:
         out = review_commit(cwd, sha, config, reviewed=reviewed)
-        if out is not None:
+        if out is not None and out.get("status") in COVERED_OUTCOMES:
             reviewed.add(patch_id(cwd, sha))
-    return len(shas)
+    return len(pending)
 
 
 def main():

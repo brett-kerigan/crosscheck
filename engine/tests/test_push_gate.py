@@ -172,16 +172,41 @@ def test_main_fail_closed_on_internal_error(monkeypatch, capsys):
     assert "gate error (fail closed)" in capsys.readouterr().err
 
 
-# --- (g) reviewed-but-parked blocks with the cap cause named -----------------------------
+# --- (g) a sweep parked over cap blocks with the cap cause named -------------------------
+# (Reworked with success-only coverage: a parked journal row no longer marks the sha
+# covered, so the sweep RETRIES it — the block signal is the sweep's own outcome, not a
+# journal scan. The cause, message, and override-lifts-it semantics are unchanged.)
 
-def test_reviewed_but_parked_blocks_until_override(tmp_path, monkeypatch):
+def test_sweep_parked_over_cap_blocks_until_override(tmp_path, monkeypatch):
     _isolate(tmp_path, monkeypatch)
     d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
-    _journal(d, sha, outcome="parked-over-cap")
+    _journal(d, sha, outcome="parked-over-cap")  # a past run parked it: NOT covered
     root = common.repo_root(d)
+    monkeypatch.setattr(commit_hook, "review_commit",  # the retry parks again (still over cap)
+                        lambda cwd, s, config, reviewed=None: {"status": "parked-over-cap"})
     code, msg = push_gate.decide([_line(sha)], d, CFG)
     assert code == 1 and "cap" in msg and f"override {root}" in msg
     # the block message's own remedy must work: a recorded override lifts THIS block too
     ov = resolve.add_override(root, "outage — pushing with the review parked")
     code2, msg2 = push_gate.decide([_line(sha)], d, CFG)
     assert code2 == 0 and ov["override_id"] in msg2
+
+
+def test_previously_parked_sha_is_retried_and_success_unblocks(tmp_path, monkeypatch):
+    # Parked rows are not covered, so the sweep naturally retries them — and a successful
+    # retry lifts the cap block with no human action (the starved-forever failure mode).
+    _isolate(tmp_path, monkeypatch)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
+    _journal(d, sha, outcome="parked-over-cap")
+    retried = []
+
+    def review_ok(cwd, s, config, reviewed=None):
+        if commit_hook.patch_id(cwd, s) in (reviewed or set()):
+            return None
+        retried.append(s)
+        return {"status": "audited", "n_flagged": 0}
+
+    monkeypatch.setattr(commit_hook, "review_commit", review_ok)
+    code, msg = push_gate.decide([_line(sha)], d, CFG)
+    assert retried == [sha]  # the parked sha was genuinely re-reviewed by the sweep
+    assert code == 0 and "push allowed" in msg

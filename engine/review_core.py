@@ -90,7 +90,10 @@ def review(task, artifact, config, source=None):
     if seats.todays_spend("live", repo) >= cap:
         os.makedirs(QUEUE, exist_ok=True)
         with open(os.path.join(QUEUE, task["task_id"] + ".json"), "w", encoding="utf-8") as f:
-            json.dump({"task": task, "artifact": artifact[:60000]}, f, ensure_ascii=False)
+            # source rides along so a parked COMMIT review drains as a commit review
+            # (trigger/commit/patch_id stamp intact) — per-turn parks record None.
+            json.dump({"task": task, "artifact": artifact[:60000], "source": source},
+                      f, ensure_ascii=False)
         stream.emit("PARKED", f"daily ${cap:.2f} cap reached for {repo} — "
                     f"review queued, will run when spend allows")
         return {"status": "parked-over-cap"}

@@ -267,7 +267,10 @@ def drain_queue(config, max_jobs=2):
             if seats.todays_spend("live", routing.repo_name(cwd, config)) >= routing.cap_for(cwd, config):
                 continue
             os.remove(path)  # claim before running; a crash loses one job, never double-runs it
-            outcome = audit(job["task"], job["artifact"], config)
+            # source passes through so a parked commit review drains as a commit review;
+            # per-turn jobs (and legacy queue records) have no source -> None -> unchanged.
+            outcome = review_core.review(job["task"], job["artifact"], config,
+                                         job.get("source"))
             _append(TASKS, {"task_id": job["task"]["task_id"], "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
                             "stage": "drain", "task_type": job["task"]["task_type"], **outcome})
         except Exception:

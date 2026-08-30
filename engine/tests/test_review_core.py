@@ -86,6 +86,27 @@ def test_source_stamp_lands_on_finding_rows(tmp_path, monkeypatch):
     assert row["task_id"] == "t_eq1"      # collision refused
     assert set(row) == LEGACY_KEYS | {"trigger", "commit", "patch_id", "artifact_path"}
 
+def test_park_path_keeps_commit_identity_in_queue_record(tmp_path, monkeypatch):
+    # A parked commit review must come back as a COMMIT review when it drains: the queue
+    # record carries {"task", "artifact", "source"} — losing source would re-run the job
+    # as a per-turn review (no trigger/commit/patch_id stamp on its finding rows).
+    monkeypatch.setattr(seats, "run_seat", _fake_seats([]))
+    monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 99.0)  # over cap -> park
+    monkeypatch.setattr(review_core, "QUEUE", str(tmp_path / "queue"))
+    src = {"trigger": "commit", "commit": "abc123", "patch_id": "p1",
+           "artifact_path": "artifacts/t_eq1.diff"}
+    out = review_core.review(_task(tmp_path), ARTIFACT, _config(), source=src)
+    assert out == {"status": "parked-over-cap"}
+    job = json.load(open(tmp_path / "queue" / "t_eq1.json", encoding="utf-8"))
+    assert set(job) == {"task", "artifact", "source"}
+    assert job["source"] == src and job["artifact"] == ARTIFACT
+    # per-turn park: no source -> None recorded, drain behavior unchanged
+    out2 = review_core.review(dict(_task(tmp_path), task_id="t_eq2"), ARTIFACT, _config())
+    assert out2 == {"status": "parked-over-cap"}
+    job2 = json.load(open(tmp_path / "queue" / "t_eq2.json", encoding="utf-8"))
+    assert set(job2) == {"task", "artifact", "source"} and job2["source"] is None
+
+
 def test_stop_hook_audit_delegates(monkeypatch):
     # Behavioral, not identity: audit() must actually CALL review_core.review with its own
     # args (no source) and return its value — __wrapped__ alone can't prove the call happens.
