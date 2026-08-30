@@ -62,29 +62,77 @@ def _parents(cwd, sha):
     return line.split()[1:] if line else []
 
 
+def _remerge_diff(cwd, sha):
+    """rc-aware --remerge-diff (evil-merge content only, git >= 2.36). Direct subprocess so
+    the return code is VISIBLE: rc == 0 with empty output is a legitimately clean merge;
+    rc != 0 (git too old, driver death, timeout) means the caller must fall back to the
+    first-parent diff — common.git would swallow both cases into the same ""."""
+    try:
+        r = subprocess.run(["git", *common._GIT_SAFE, "show", "--no-ext-diff",
+                            "--no-textconv", "--remerge-diff", "--format=", sha],
+                           cwd=cwd, capture_output=True, encoding="utf-8",
+                           errors="replace", timeout=30, env=common._GIT_ENV)
+        return r.returncode, (r.stdout or "")
+    except Exception:
+        return 1, ""
+
+
 def _first_parent_diff(cwd, sha):
     parents = _parents(cwd, sha)
     base = parents[0] if parents else common.EMPTY_TREE
     # --no-ext-diff: common._GIT_SAFE sets `-c diff.external=` and this git treats the
     # empty value as an external diff COMMAND ("fatal: external diff died"), which
-    # common.git swallows into "". Forcing the internal machinery (the guard's intent)
-    # is the same precedent common.committed_rename_origins already uses.
+    # common.git swallows into "". --no-textconv: a subject repo's .gitattributes+textconv
+    # driver executes attacker-chosen code and rewrites both diff sides to the same text —
+    # silently EMPTYING the hunks — so every content-producing call forces the internal
+    # machinery (the same precedent common.committed_rename_origins uses).
     if len(parents) >= 2:
-        # evil-merge content only (git >= 2.36). common.git NEVER raises — any failure
-        # (git < 2.36, timeout) returns "" exactly like a clean merge, mirroring how
-        # stop_hook treats git() output. Either way there is no evil-merge content to
-        # review; the changed-paths listing still comes from the first-parent diff.
-        return _git(cwd, "show", "--no-ext-diff", "--remerge-diff", "--format=", sha,
-                    big=True), base
-    return _git(cwd, "diff", "--no-ext-diff", "-M", "-C", "--find-copies-harder",
-                base, sha, big=True), base
+        rc, remerge = _remerge_diff(cwd, sha)
+        if rc == 0:
+            return remerge, base  # empty here = legitimately clean merge, not a failure
+        # rc != 0: --remerge-diff unavailable or died — first-parent diff is the fallback
+    return _git(cwd, "diff", "--no-ext-diff", "--no-textconv", "-M", "-C",
+                "--find-copies-harder", base, sha, big=True), base
 
 
 def patch_id(cwd, sha):
-    diff, _ = _first_parent_diff(cwd, sha)
+    """Patch identity from PLAIN PLUMBING presentation: diff-tree with no -M/-C/
+    --find-copies-harder. Git's own patch-id machinery disables rename/copy detection
+    because the classification is base-dependent (the same change presents as a copy
+    record on one base and a plain add on another) and would break identity across
+    rebase/cherry-pick. -M -C stay on the REVIEW artifact only. Root commits diff
+    against the empty tree."""
+    parents = _parents(cwd, sha)
+    base = parents[0] if parents else common.EMPTY_TREE
+    diff = _git(cwd, "diff-tree", "--no-ext-diff", "--no-textconv", "--root", "-p",
+                base, sha, big=True)
     out = subprocess.run(["git", "patch-id", "--stable"], input=diff, text=True,
                          capture_output=True, cwd=cwd)
     return out.stdout.split()[0] if out.stdout.strip() else "empty_" + sha[:12]
+
+
+def _commit_rename_origins(cwd, base, sha):
+    """{dest_rel: orig_rel} for renames/copies IN THIS COMMIT — two-ended (base..sha).
+    The one-ended common.committed_rename_origins(cwd, base) diffs base against the
+    WORKING TREE, so once HEAD advances past the commit under review, later history can
+    erase the R/C record (the dest deleted or rewritten) and `git show <sha>:<dest>`
+    would leak the sensitive origin's content into the artifact."""
+    raw = _git(cwd, "diff", "--no-ext-diff", "--no-textconv", "-M", "-C",
+               "--find-copies-harder", "--name-status", "-z", base, sha, big=True)
+    fields = raw.split("\0")
+    out = {}
+    i = 0
+    while i < len(fields):
+        st = fields[i]
+        i += 1
+        if not st:
+            continue
+        if st[0] in "RC" and i + 1 < len(fields):
+            out[fields[i + 1]] = fields[i]
+            i += 2
+        else:
+            i += 1
+    return out
 
 
 def collect_commit_artifact(cwd, sha, config):
@@ -97,7 +145,7 @@ def collect_commit_artifact(cwd, sha, config):
     if changed and not any(not _ignored(p) for p in changed):
         return None, changed
     sensitive_dest = {dest for dest, orig in
-                      common.committed_rename_origins(cwd, base).items()
+                      _commit_rename_origins(cwd, base, sha).items()
                       if common.is_sensitive_path(orig)}
     diff = common.strip_ignored_sections(
         common.filter_diff(diff, extra_sensitive=sensitive_dest), ignore_exts)
@@ -106,8 +154,11 @@ def collect_commit_artifact(cwd, sha, config):
         if common.is_sensitive_path(tf) or tf in sensitive_dest:
             files_blob += f"\n--- SENSITIVE FILE EXCLUDED: {tf} ---\n"
             continue
-        try:  # committed state, never the working tree
-            blob = _git(cwd, "show", f"{sha}:{tf}", big=True)
+        try:  # committed state, never the working tree; --no-textconv so a subject
+            # repo's textconv driver can't rewrite the blob (probed: some git builds
+            # apply textconv to `show <sha>:<path>`), --no-ext-diff for uniformity
+            blob = _git(cwd, "show", "--no-ext-diff", "--no-textconv", f"{sha}:{tf}",
+                        big=True)
             if len(blob) < 30000:
                 files_blob += f"\n--- CURRENT CONTENT: {tf} ---\n" + blob
         except Exception:
