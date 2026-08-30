@@ -45,9 +45,14 @@ def main():
         payload = {}
     print(_health_line())  # fail-VISIBLE — printed FIRST so a broken config can never silence it
     _h = _read_health()
-    if _h.get("gate_tamper"):
+    # gate_tamper is a per-repo latch dict ({root: ts}); the legacy single-latch form
+    # (a ts string + gate_tamper_repo) still warns. One line per tampered repo.
+    _t = _h.get("gate_tamper")
+    _tampers = _t if isinstance(_t, dict) else (
+        {_h.get("gate_tamper_repo", "a gated repo"): _t} if _t else {})
+    for _repo in sorted(_tampers):
         print(f"⚠ GATE-TAMPER: pre-push shim modified or missing in "
-              f"{_h.get('gate_tamper_repo', 'a gated repo')} — reinstall with engine/install_gate.py")
+              f"{_repo} — reinstall with engine/install_gate.py")
     try:
         config = routing.load_config()
     except Exception:

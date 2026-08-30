@@ -154,6 +154,24 @@ def test_parked_outcome_is_retried_with_a_fresh_task_id(tmp_path, monkeypatch):
     assert rows[0]["task_id"] != rows[1]["task_id"]
 
 
+def test_persisted_artifact_is_packet_capped_byte_identical(tmp_path, monkeypatch):
+    # Artifact fidelity (QA round 3): findings.html renders artifacts/<task_id>.diff as
+    # "exactly what both reviewers saw" — so the persisted file must be the PACKET-CAPPED
+    # change (seats._fit_to_budget with the packet's own caps), truncation marker and all,
+    # byte-identical to what build_packet handed the seats. Never the raw oversized diff.
+    calls = []
+    _isolate(tmp_path, monkeypatch, calls)
+    d = _repo(tmp_path)
+    big = "\n".join(f"x{i} = {i}" for i in range(400))
+    sha = _commit(d, "a.py", big + "\n", "big change")
+    cfg = {"ignore_exts": [".md"], "packet_caps": {"change_chars": 1500}}
+    out = commit_hook.review_commit(d, sha, cfg)
+    assert out is not None and len(calls) == 1
+    persisted = open(calls[0]["source"]["artifact_path"], encoding="utf-8").read()
+    assert "[REVIEW PACKET TRUNCATED" in persisted
+    assert persisted == seats._fit_to_budget(calls[0]["artifact"], 1500)
+
+
 def test_seat_error_journals_review_error_not_covered(tmp_path, monkeypatch):
     # A planned seat raising is NOT a completed cross-family review: the journal row must
     # say review_error (an uncovered outcome — the gate blocks it, the frontier retries it),

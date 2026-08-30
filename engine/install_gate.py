@@ -53,19 +53,39 @@ def _write_registry(reg):
     os.replace(tmp, GATE_INSTALLS)
 
 
-def _clear_tamper():
-    """A successful (re)install ends the tamper state, so the latch must clear — the
-    GATE-TAMPER warning's own printed remedy IS this reinstall, and a warning that
-    survives its remedy trains humans to ignore it. Other health fields are untouched."""
+def tamper_latches(health):
+    """{repo_root: ts} tamper latches from a health dict, tolerating the legacy
+    single-latch form (gate_tamper=<ts string> + gate_tamper_repo=<root>)."""
+    t = (health or {}).get("gate_tamper")
+    if isinstance(t, dict):
+        return dict(t)
+    if t:
+        return {(health or {}).get("gate_tamper_repo") or "?": t}
+    return {}
+
+
+def _clear_tamper(root):
+    """A successful (re)install ends THIS repo's tamper state, so its latch must clear —
+    the GATE-TAMPER warning's own printed remedy IS this reinstall, and a warning that
+    survives its remedy trains humans to ignore it. Repo-scoped (QA round 3): the latch
+    is a per-repo dict, and reinstalling repo B never clears repo A's standing warning.
+    Other health fields are untouched."""
     try:
         with open(HEALTH, encoding="utf-8") as f:
             h = json.load(f)
     except Exception:
         return
-    if "gate_tamper" not in h and "gate_tamper_repo" not in h:
+    latches = tamper_latches(h)
+    if root not in latches:
         return
-    h.pop("gate_tamper", None)
-    h.pop("gate_tamper_repo", None)
+    del latches[root]
+    if latches:
+        h["gate_tamper"] = latches
+        if h.get("gate_tamper_repo") == root:  # legacy pointer follows a surviving latch
+            h["gate_tamper_repo"] = sorted(latches)[0]
+    else:
+        h.pop("gate_tamper", None)
+        h.pop("gate_tamper_repo", None)
     try:
         with open(HEALTH, "w", encoding="utf-8") as f:
             json.dump(h, f)
@@ -99,7 +119,7 @@ def install(repo_root, config=None):
     reg[root] = {"shim_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                  "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
     _write_registry(reg)
-    _clear_tamper()  # the install succeeded: the reinstall remedy ends the tamper warning
+    _clear_tamper(root)  # the install succeeded: the remedy ends THIS repo's tamper warning
     print(f"crosscheck gate installed: {hook}")
     print(f"registered (shim sha256) in {GATE_INSTALLS} — the registry, not .git/, "
           f"is the authority on which repos are gated")

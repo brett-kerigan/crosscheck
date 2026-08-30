@@ -20,11 +20,7 @@ import routing  # noqa: E402
 import seats  # noqa: E402
 import stream  # noqa: E402
 import common  # noqa: E402
-
-
-def _append(path, rec):
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+import resolve  # noqa: E402
 
 
 def project_context(cwd):
@@ -157,7 +153,9 @@ def review(task, artifact, config, source=None):
         # Source-identity stamp (trigger/commit/patch_id/artifact_path). Additive only:
         # source keys must never overwrite the legacy schema — "status" stays "open".
         row.update({k: v for k, v in (source or {}).items() if k not in row})
-        _append(FINDINGS, row)
+        # Locked append (resolve owns the findings lock): a resolver rewriting the file
+        # concurrently can never lose this row to its read-modify-write.
+        resolve.append_finding(row, path=FINDINGS)
         stream.emit("FLAG", f"{g['n_convergent']} reviewers agree → FLAG [{finding_id}]  "
                     f"{seats.location_str(lead['location'])[:120]}  — {lead['mechanism'][:140]}",
                     finding_id=finding_id, task_id=task["task_id"])

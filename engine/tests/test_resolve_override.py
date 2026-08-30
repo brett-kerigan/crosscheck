@@ -3,6 +3,7 @@ single-use overrides, atomic locked writes, view regeneration on successful writ
 import json
 import os
 import sys
+import threading
 import time
 import types
 
@@ -162,6 +163,57 @@ def test_live_lock_blocks_write_and_file_is_untouched(tmp_path, monkeypatch):
         resolve.resolve("f_1", "resolved")
     assert _rows(p)[0]["status"] == "open"
     os.unlink(p + ".lock")
+
+
+def test_concurrent_append_survives_resolver_rewrite(tmp_path, monkeypatch):
+    # The lost-append (QA round 3): resolver reads, a reviewer appends a finding, resolver
+    # rewrites from its stale read — the append vanishes. Fixed by read-modify-write fully
+    # inside the lock plus a LOCKED append path (append_finding): the appender must wait
+    # for the rewrite, so its row lands after and survives. The interleave is forced by
+    # firing the appender from inside the resolver's read.
+    p = _findings(tmp_path, monkeypatch)
+    new_row = {"finding_id": "f_new", "status": "open", "repo_root": "/r",
+               "location": "c.py", "mechanism": "m3"}
+    state = {}
+    real_load = resolve._load
+
+    def racing_load(path=None):
+        rows = real_load(path)
+        if "thread" not in state:
+            t = threading.Thread(target=lambda: resolve.append_finding(new_row))
+            state["thread"] = t
+            t.start()
+            t.join(timeout=0.5)
+            # The resolver holds the lock across its read: the appender must still be
+            # WAITING here (pre-fix it appended instantly — and was then rewritten away).
+            state["appender_blocked"] = t.is_alive()
+        return rows
+
+    monkeypatch.setattr(resolve, "_load", racing_load)
+    assert resolve.resolve("f_1", "resolved") is True
+    state["thread"].join(timeout=5)
+    assert not state["thread"].is_alive()
+    assert state["appender_blocked"] is True
+    rows = _rows(p)
+    ids = [r["finding_id"] for r in rows]
+    assert "f_new" in ids  # the append survived the concurrent rewrite
+    assert next(r for r in rows if r["finding_id"] == "f_1")["status"] == "resolved"
+    assert not os.path.exists(p + ".lock")
+
+
+def test_append_finding_appends_without_rendering(tmp_path, monkeypatch):
+    # append_finding is the reviewer's write path: locked, append-only, and it never
+    # regenerates the view (batch callers render once per batch, matching today's
+    # per-turn behavior where appends have never been render points).
+    p = _findings(tmp_path, monkeypatch)
+    calls = []
+    fake = types.ModuleType("findings_view")
+    fake.render = lambda: calls.append(1)
+    monkeypatch.setitem(sys.modules, "findings_view", fake)
+    resolve.append_finding({"finding_id": "f_3", "status": "open"})
+    rows = _rows(p)
+    assert rows[-1]["finding_id"] == "f_3" and len(rows) == 3
+    assert calls == [] and not os.path.exists(p + ".lock")
 
 
 # --- (e) view regeneration --------------------------------------------------------------

@@ -122,6 +122,25 @@ def test_render_writes_atomically_and_never_mutates_findings(tmp_path, monkeypat
     assert open(out, encoding="utf-8").read() == page
 
 
+def test_render_tmp_file_is_unique_per_call(tmp_path, monkeypatch):
+    # Two concurrent renderers sharing the fixed name out+".tmp" can torn-write or unlink
+    # each other's half-written page; tempfile.mkstemp in the target directory gives every
+    # call its own temp file before the atomic os.replace.
+    _seed(tmp_path, monkeypatch)
+    seen = []
+    real_replace = os.replace
+
+    def recording_replace(src, dst):
+        seen.append(src)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(findings_view.os, "replace", recording_replace)
+    findings_view.render()
+    findings_view.render()
+    assert len(seen) == 2 and seen[0] != seen[1]
+    assert not [p for p in os.listdir(tmp_path) if ".tmp" in p]  # no temp residue
+
+
 def test_run_frontier_rerenders_when_a_review_ran(tmp_path, monkeypatch):
     import commit_hook  # noqa: E402
     import review_core  # noqa: E402

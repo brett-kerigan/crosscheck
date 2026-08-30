@@ -54,22 +54,25 @@ def _acquire_lock(p):
             time.sleep(0.05)
 
 
-def _write(rows, path=None):
-    p = path or FINDINGS
-    fd = _acquire_lock(p)
+def _release_lock(fd, p):
+    os.close(fd)
     try:
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            for r in rows:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        os.replace(tmp, p)
-    finally:
-        os.close(fd)
-        try:
-            os.unlink(p + ".lock")
-        except OSError:
-            pass
-    _rerender()
+        os.unlink(p + ".lock")
+    except OSError:
+        pass
+
+
+def _write_rows(rows, path=None):
+    """Atomic rewrite (tmp + os.replace). The caller MUST already hold the path's lock:
+    every read-modify-write lives entirely inside one critical section, so a concurrent
+    locked append (append_finding) can never land between a mutator's read and its
+    rewrite and be silently erased."""
+    p = path or FINDINGS
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    os.replace(tmp, p)
 
 
 def _rerender():
@@ -80,15 +83,36 @@ def _rerender():
         pass  # view is a renderer; its absence or failure never blocks a resolution
 
 
+def append_finding(row, path=None):
+    """Locked append for reviewer-side finding rows (review_core's write path). An append
+    that went around the lock could land between a mutator's read and its rewrite and be
+    lost to the rewrite; through the shared lock it either lands before the read (and is
+    carried through) or waits for the rewrite (and survives after it). Appends never
+    regenerate the view — batch callers render, exactly as the per-turn path always has."""
+    p = path or FINDINGS
+    fd = _acquire_lock(p)
+    try:
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    finally:
+        _release_lock(fd, p)
+
+
 def _mutate(fid, want_status, updates):
-    rows = _load()
+    fd = _acquire_lock(FINDINGS)  # lock BEFORE the read: the full RMW is one critical section
     hit = False
-    for r in rows:
-        if r.get("finding_id") == fid and r.get("status") == want_status:
-            r.update(updates)
-            hit = True
+    try:
+        rows = _load()
+        for r in rows:
+            if r.get("finding_id") == fid and r.get("status") == want_status:
+                r.update(updates)
+                hit = True
+        if hit:
+            _write_rows(rows)
+    finally:
+        _release_lock(fd, FINDINGS)
     if hit:
-        _write(rows)
+        _rerender()
     return hit
 
 
@@ -107,26 +131,40 @@ def add_override(repo_root, reason):
     reason = (reason or "").strip()
     if not reason:
         raise ValueError("override requires a reason")
-    rows = _load(OVERRIDES)
-    taken = {r.get("override_id") for r in rows}
-    oid, n = f"o_{int(time.time() * 1000)}", 1
-    while oid in taken:  # two adds in one millisecond still get distinct ids
-        oid, n = f"o_{int(time.time() * 1000)}_{n}", n + 1
-    row = {"override_id": oid, "repo_root": repo_root, "reason": reason[:500],
-           "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "consumed_ts": None}
-    rows.append(row)
-    _write(rows, OVERRIDES)
+    fd = _acquire_lock(OVERRIDES)  # lock before read: id allocation + append is one RMW
+    try:
+        rows = _load(OVERRIDES)
+        taken = {r.get("override_id") for r in rows}
+        oid, n = f"o_{int(time.time() * 1000)}", 1
+        while oid in taken:  # two adds in one millisecond still get distinct ids
+            oid, n = f"o_{int(time.time() * 1000)}_{n}", n + 1
+        row = {"override_id": oid, "repo_root": repo_root, "reason": reason[:500],
+               "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "consumed_ts": None}
+        rows.append(row)
+        _write_rows(rows, OVERRIDES)
+    finally:
+        _release_lock(fd, OVERRIDES)
+    _rerender()
     return row
 
 
 def consume_override(repo_root):
-    rows = _load(OVERRIDES)
-    for r in rows:  # file order is append order — the first hit is the oldest unconsumed
-        if r.get("repo_root") == repo_root and not r.get("consumed_ts"):
-            r["consumed_ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            _write(rows, OVERRIDES)
-            return r
-    return None
+    fd = _acquire_lock(OVERRIDES)  # lock before read: two gates racing must not both consume
+    hit = None
+    try:
+        rows = _load(OVERRIDES)
+        for r in rows:  # file order is append order — the first hit is the oldest unconsumed
+            if r.get("repo_root") == repo_root and not r.get("consumed_ts"):
+                r["consumed_ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                hit = r
+                break
+        if hit:
+            _write_rows(rows, OVERRIDES)
+    finally:
+        _release_lock(fd, OVERRIDES)
+    if hit:
+        _rerender()
+    return hit
 
 
 def main():

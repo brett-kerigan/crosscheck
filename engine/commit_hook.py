@@ -55,7 +55,16 @@ def verify_gate(cwd):
     stream.emit("GATE-TAMPER", f"⚠ pre-push shim modified or missing in {root} — the push "
                 f"gate is NOT enforcing there. Reinstall: python engine/install_gate.py {root}",
                 repo_root=root)
-    _stamp_health(gate_tamper=time.strftime("%Y-%m-%d %H:%M:%S"), gate_tamper_repo=root)
+    # Per-repo latch dict (QA round 3): each tampered repo latches independently, so
+    # reinstalling one repo can only clear its own warning (install_gate._clear_tamper).
+    # gate_tamper_repo stays stamped with the most recent hit for legacy readers.
+    try:
+        with open(HEALTH, encoding="utf-8") as f:
+            latches = install_gate.tamper_latches(json.load(f))
+    except Exception:
+        latches = {}
+    latches[root] = time.strftime("%Y-%m-%d %H:%M:%S")
+    _stamp_health(gate_tamper=latches, gate_tamper_repo=root)
     return False
 
 
@@ -299,8 +308,13 @@ def review_commit(cwd, sha, config, reviewed=None):
         if artifact:
             os.makedirs(ARTIFACTS, exist_ok=True)
             art_path = os.path.join(ARTIFACTS, task_id + ".diff")
+            caps = (config or {}).get("packet_caps", {})
             with open(art_path, "w", encoding="utf-8") as f:
-                f.write(artifact)
+                # Artifact fidelity: persist the PACKET-CAPPED change — the same
+                # seats._fit_to_budget the packet applies, with the same caps — so
+                # the file findings.html renders is byte-identical to what the seats
+                # received, truncation marker included. Never the raw oversized diff.
+                f.write(seats._fit_to_budget(artifact, caps.get("change_chars", 40000)))
             outcome = review_core.review(task, artifact, config,
                                          source={"trigger": "commit", "commit": sha,
                                                  "patch_id": pid, "artifact_path": art_path})

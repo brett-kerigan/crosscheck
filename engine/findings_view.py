@@ -13,6 +13,7 @@ import html
 import json
 import os
 import sys
+import tempfile
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
@@ -452,10 +453,22 @@ def render(findings_path=None, audits_dir=None, artifacts_dir=None, out_path=Non
             f"{details}\n"
             f"  {FOOTER}\n"
             "</div>\n")
-    tmp = out_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(page)
-    os.replace(tmp, out_path)
+    # Unique same-directory temp file (mkstemp), then atomic replace: two concurrent
+    # renderers sharing one fixed ".tmp" name could torn-write or unlink each other's
+    # half-written page; with per-call names the loser merely overwrites the winner's
+    # finished page with its own equally-finished one.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(out_path) or ".",
+                               prefix=os.path.basename(out_path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(page)
+        os.replace(tmp, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return page
 
 
