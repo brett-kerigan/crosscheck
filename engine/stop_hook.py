@@ -64,8 +64,13 @@ def collect_artifact(cwd, pre_head, pre_content, config=None):
                       if orig and common.is_sensitive_path(orig)}
     sensitive_dest |= {dest for dest, orig in common.committed_rename_origins(cwd, base).items()
                        if common.is_sensitive_path(orig)}
+    # --no-ext-diff --no-textconv (commit_hook._first_parent_diff precedent): a subject repo's
+    # forced external-diff/textconv driver otherwise kills or rewrites this content diff —
+    # common.git swallows the death into "" and the artifact silently degrades to blobs only.
+    # The --name-only call above needs nothing: it produces no content, so no driver runs.
     diff = _strip_ignored_sections(
-        common.filter_diff(_git(cwd, "diff", "-M", "-C", "--find-copies-harder", base, big=True),
+        common.filter_diff(_git(cwd, "diff", "--no-ext-diff", "--no-textconv", "-M", "-C",
+                                "--find-copies-harder", base, big=True),
                                 extra_sensitive=sensitive_dest),
         ignore_exts)
     # The diff alone is not auditable: without the surrounding file, an auditor can only check
