@@ -5,7 +5,7 @@ import json, os, subprocess, sys, time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
-import common, routing, review_core, stream  # noqa: E402
+import common, resolve, routing, review_core, seats, stream  # noqa: E402
 
 COMMIT_REVIEWS = os.path.join(BASE_DIR, "commit_reviews.jsonl")
 ARTIFACTS = os.path.join(BASE_DIR, "artifacts")
@@ -83,6 +83,31 @@ def reviewed_patch_ids():
     return pids
 
 
+def _mark_commit_duplicates(task_id, repo_root):
+    """Commit-path dedup (spec §2, R6): reclassify THIS review's just-written open rows
+    against older open findings for the same repo — same place (seats._same_locus) AND same
+    problem (seats._same_defect), the exact matchers convergent_findings uses. A match becomes
+    status:"duplicate" via resolve.mark_duplicate (the findings file's only mutator) and is
+    announced on the stream — recorded, never silent, reports never discarded. The per-turn
+    path never calls this; the core gains no dedup parameter (R1 discipline)."""
+    rows = resolve._load()
+    new_rows = [r for r in rows if r.get("task_id") == task_id and r.get("status") == "open"]
+    for row in new_rows:
+        locus = seats.parse_location(row.get("location"))
+        for old in rows:
+            if (old.get("status") == "open" and old.get("repo_root") == repo_root
+                    and old.get("task_id") != task_id
+                    and seats._same_locus(locus, seats.parse_location(old.get("location")),
+                                          seats.LINE_TOLERANCE)
+                    and seats._same_defect(row.get("mechanism"), old.get("mechanism"))):
+                if resolve.mark_duplicate(row["finding_id"], old["finding_id"]):
+                    stream.emit("DUP", f"[{row['finding_id']}] duplicates open "
+                                f"[{old['finding_id']}] — marked duplicate, not re-raised",
+                                finding_id=row["finding_id"], dup_of=old["finding_id"],
+                                task_id=task_id)
+                break
+
+
 def review_commit(cwd, sha, config, reviewed=None):
     pid = patch_id(cwd, sha)
     if pid in (reviewed if reviewed is not None else reviewed_patch_ids()):
@@ -101,6 +126,8 @@ def review_commit(cwd, sha, config, reviewed=None):
         outcome = review_core.review(task, artifact, config,
                                      source={"trigger": "commit", "commit": sha,
                                              "patch_id": pid, "artifact_path": art_path})
+        if outcome.get("n_flagged"):
+            _mark_commit_duplicates(task_id, common.repo_root(cwd))
     with open(COMMIT_REVIEWS, "a", encoding="utf-8") as f:
         f.write(json.dumps({"patch_id": pid, "sha": sha, "task_id": task_id,
                             "repo_root": common.repo_root(cwd),
