@@ -69,3 +69,76 @@ def collect_commit_artifact(cwd, sha, config):
             pass
     artifact = common.scrub((diff or "") + files_blob)
     return (artifact if artifact.strip() else None), changed
+
+
+def reviewed_patch_ids():
+    pids = set()
+    if os.path.isfile(COMMIT_REVIEWS):
+        with open(COMMIT_REVIEWS, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    pids.add(json.loads(line)["patch_id"])
+                except Exception:
+                    continue
+    return pids
+
+
+def review_commit(cwd, sha, config, reviewed=None):
+    pid = patch_id(cwd, sha)
+    if pid in (reviewed if reviewed is not None else reviewed_patch_ids()):
+        return None
+    msg = _git(cwd, "log", "-1", "--format=%B", sha).strip()
+    task_id = f"c_{sha[:10]}_{int(time.time())}"
+    artifact, changed = collect_commit_artifact(cwd, sha, config)
+    task = {"task_id": task_id, "cwd": cwd, "prompt": msg, "session_id": "commit",
+            "task_type": routing.derive_task_type(msg, changed, cwd, config)}
+    outcome = {"status": "skipped-no-artifact"}
+    if artifact:
+        os.makedirs(ARTIFACTS, exist_ok=True)
+        art_path = os.path.join(ARTIFACTS, task_id + ".diff")
+        with open(art_path, "w", encoding="utf-8") as f:
+            f.write(artifact)
+        outcome = review_core.review(task, artifact, config,
+                                     source={"trigger": "commit", "commit": sha,
+                                             "patch_id": pid, "artifact_path": art_path})
+    with open(COMMIT_REVIEWS, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"patch_id": pid, "sha": sha, "task_id": task_id,
+                            "repo_root": common.repo_root(cwd),
+                            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "outcome": outcome.get("status")}, ensure_ascii=False) + "\n")
+    return outcome
+
+
+def run_frontier(cwd, config, cap=50):
+    shas = [s for s in _git(cwd, "rev-list", "HEAD", "--not", "--remotes",
+                            "--reverse").splitlines() if s.strip()][:cap]
+    reviewed = reviewed_patch_ids()
+    for sha in shas:
+        out = review_commit(cwd, sha, config, reviewed=reviewed)
+        if out is not None:
+            reviewed.add(patch_id(cwd, sha))
+    return len(shas)
+
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        return
+    config = routing.load_config()
+    if not config.get("enabled", True):
+        return
+    cwd = payload.get("cwd") or os.getcwd()
+    if not common.is_git_repo(cwd):
+        return
+    if routing.is_shadow(cwd, config):
+        return  # commit mode requires a live repo (spec §2 amendment); install refuses too
+    run_frontier(cwd, config)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass
+    sys.exit(0)  # observer identity: never block, never instruct
