@@ -71,13 +71,21 @@ schemas byte-match the pre-refactor behavior under mocked seats.
   `commit_reviews.jsonl` row is written whether or not findings result.
 - **Coverage keying — patch-id, never sha:** clean rebase/cherry-pick ⇒ same patch-id ⇒ no
   re-review, no re-spend. Amend/squash ⇒ new patch-id ⇒ reviewed as the new shipping unit.
-- **Dedup (commit path only, R6):** before appending an `open` row, check open findings for
-  this `repo_root` with the existing deterministic matcher (`seats._same_locus` AND
-  `seats._same_defect`); a match appends `status:"duplicate", dup_of:<id>` instead —
-  recorded, never silent, reports never discarded. The gate counts only `open`.
+- **Dedup (commit path only, R6):** after its review completes, the commit adapter
+  reclassifies its own just-written rows against *older* open findings for this
+  `repo_root` using the existing deterministic matcher (`seats._same_locus` AND
+  `seats._same_defect`); a match becomes `status:"duplicate", dup_of:<id>` — recorded,
+  never silent, reports never discarded. The mutation is performed by
+  `resolve.mark_duplicate()` — `resolve.py` is the findings file's only mutator, as a
+  library as well as a CLI. The gate counts only `open`. The core gains no dedup
+  parameter (R1 discipline).
 - Spend: existing per-repo caps apply unchanged via `routing.cap_for` /
-  `seats.todays_spend`. Recommended (not required): `repos.<name>.shadow: true` for the
-  per-turn seat calls in repos running commit review — an existing parameter, not a mode.
+  `seats.todays_spend`.
+- **Shadow is incompatible with commit-boundary mode** (amended after code read:
+  `routing.is_shadow` is consulted inside the shared pipeline, so a shadowed repo would
+  never complete commit reviews and the fail-closed gate would block every push).
+  `install_gate.py` refuses to install into a shadowed repo; per-turn/commit overlap in a
+  live repo is handled by dedup and the shared cap.
 
 ## 3. Push gate — `push_gate.py` + `install_gate.py` (R3, R5)
 
