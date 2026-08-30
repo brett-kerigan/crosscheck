@@ -1,0 +1,96 @@
+"""Crosscheck — pre-push gate installer (human-run).
+
+usage: install_gate.py <repo_root>
+
+Writes a 3-line sh shim exec-ing push_gate.py to .git/hooks/pre-push and registers its
+sha256 in gate_installs.json — the engine-side, human-owned registry is the authority on
+which repos are gated, never the agent-writable .git/. Refuses foreign hooks and shadowed
+repos. Completes with a loud warning naming the enforcement controls it does NOT provide:
+the shim is deterrence + detection locally; prevention is harness deny rules and a
+server-side pre-receive mirror. Spec: docs/superpowers/specs/2026-08-29-*.md §3.
+"""
+import hashlib
+import json
+import os
+import sys
+import time
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE_DIR)
+import common  # noqa: E402
+import routing  # noqa: E402
+
+GATE_INSTALLS = os.path.join(BASE_DIR, "gate_installs.json")
+SHIM_MARK = "crosscheck push gate"
+
+
+def shim_text():
+    return ("#!/bin/sh\n"
+            f"# {SHIM_MARK} — installed by engine/install_gate.py; do not edit\n"
+            f"exec python \"{os.path.join(BASE_DIR, 'push_gate.py')}\" \"$@\"\n")
+
+
+def hook_path(repo_root):
+    return os.path.join(repo_root, ".git", "hooks", "pre-push")
+
+
+def _load_registry():
+    try:
+        with open(GATE_INSTALLS, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _write_registry(reg):
+    tmp = GATE_INSTALLS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(reg, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, GATE_INSTALLS)
+
+
+def install(repo_root, config=None):
+    config = config if config is not None else routing.load_config()
+    root = common.repo_root(repo_root)
+    if not common.is_git_repo(root):
+        sys.exit(f"refusing: {repo_root} is not a git repo — there is no push to gate")
+    if routing.is_shadow(root, config):
+        sys.exit("refusing: repo is in shadow mode — commit reviews would never complete "
+                 "there and the fail-closed gate would block every push (spec §2 "
+                 "amendment). Un-shadow the repo first.")
+    hook = hook_path(root)
+    content = shim_text()
+    if os.path.exists(hook):
+        with open(hook, encoding="utf-8", errors="replace") as f:
+            existing = f.read()
+        if SHIM_MARK not in existing:
+            sys.exit(f"refusing: a foreign pre-push hook exists at {hook} — not "
+                     f"overwriting it. Chain the crosscheck shim into it manually, "
+                     f"or move it aside and re-run.")
+    os.makedirs(os.path.dirname(hook), exist_ok=True)
+    with open(hook, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content)
+    os.chmod(hook, 0o755)
+    reg = _load_registry()
+    reg[root] = {"shim_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                 "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+    _write_registry(reg)
+    print(f"crosscheck gate installed: {hook}")
+    print(f"registered (shim sha256) in {GATE_INSTALLS} — the registry, not .git/, "
+          f"is the authority on which repos are gated")
+    print("⚠ scope: DETERRENCE and DETECTION, not prevention — `git push --no-verify` "
+          "bypasses the shim locally; tampering is detected and warned, not stopped.")
+    print("missing enforcement controls (not installed by this tool):")
+    print("  - harness deny rule on `git push --no-verify`")
+    print("  - server-side pre-receive mirror (the real enforcement ceiling)")
+    return hook
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("usage: install_gate.py <repo_root>")
+    install(sys.argv[1])
+
+
+if __name__ == "__main__":
+    main()

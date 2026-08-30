@@ -15,12 +15,16 @@ sys.path.insert(0, BASE_DIR)
 import routing  # noqa: E402
 
 
-def _health_line():
+def _read_health():
     try:
         with open(os.path.join(BASE_DIR, "health.json"), encoding="utf-8") as f:
-            h = json.load(f)
+            return json.load(f)
     except Exception:
-        h = {}
+        return {}
+
+
+def _health_line():
+    h = _read_health()
     fails = h.get("consecutive_failures", 0)
     warn = " ⚠ DEGRADED" if fails else ""
     return (f"crosscheck-health: last audit {h.get('last_audit_ts', 'never')} · "
@@ -40,6 +44,10 @@ def main():
     except Exception:
         payload = {}
     print(_health_line())  # fail-VISIBLE — printed FIRST so a broken config can never silence it
+    _h = _read_health()
+    if _h.get("gate_tamper"):
+        print(f"⚠ GATE-TAMPER: pre-push shim modified or missing in "
+              f"{_h.get('gate_tamper_repo', 'a gated repo')} — reinstall with engine/install_gate.py")
     try:
         config = routing.load_config()
     except Exception:

@@ -1,15 +1,60 @@
 """Crosscheck — commit-boundary trigger (async adapter). Observer identity: async, silent,
 always exits 0, never instructs the session. The push gate is the guarantee; this is the
 optimization that keeps the frontier reviewed. Spec: docs/superpowers/specs/2026-08-29-*.md"""
-import json, os, subprocess, sys, time
+import hashlib, json, os, subprocess, sys, time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
-import common, resolve, routing, review_core, seats, stream  # noqa: E402
+import common, install_gate, resolve, routing, review_core, seats, stream  # noqa: E402
 
 COMMIT_REVIEWS = os.path.join(BASE_DIR, "commit_reviews.jsonl")
 ARTIFACTS = os.path.join(BASE_DIR, "artifacts")
+HEALTH = os.path.join(BASE_DIR, "health.json")
 _git = common.git
+
+
+def _stamp_health(**kv):
+    """Read-modify-write on health.json (stop_hook._read_health pattern): the reviewer is
+    fail-VISIBLE, so a degraded state must land where session_hook prints every session."""
+    try:
+        with open(HEALTH, encoding="utf-8") as f:
+            h = json.load(f)
+    except Exception:
+        h = {}
+    h.update(kv)
+    try:
+        with open(HEALTH, "w", encoding="utf-8") as f:
+            json.dump(h, f)
+    except Exception:
+        pass
+
+
+def verify_gate(cwd):
+    """Tamper DETECTION, never prevention (spec §3): gate_installs.json — engine-side,
+    human-owned — is the authority on which repos are gated. Absent from the registry →
+    True (not a gated repo). Present → the shim on disk must hash to the registered
+    sha256; deletion or mismatch emits GATE-TAMPER, stamps health.json (session_hook
+    warns at every SessionStart), and returns False."""
+    root = common.repo_root(cwd)
+    try:
+        with open(install_gate.GATE_INSTALLS, encoding="utf-8") as f:
+            entry = json.load(f).get(root)
+    except Exception:
+        entry = None
+    if not entry:
+        return True
+    try:
+        with open(install_gate.hook_path(root), "rb") as f:
+            actual = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        actual = None  # deleted shim is tamper, same as a rewritten one
+    if actual == entry.get("shim_sha256"):
+        return True
+    stream.emit("GATE-TAMPER", f"⚠ pre-push shim modified or missing in {root} — the push "
+                f"gate is NOT enforcing there. Reinstall: python engine/install_gate.py {root}",
+                repo_root=root)
+    _stamp_health(gate_tamper=time.strftime("%Y-%m-%d %H:%M:%S"), gate_tamper_repo=root)
+    return False
 
 
 def _parents(cwd, sha):
@@ -156,6 +201,7 @@ def main():
     if not config.get("enabled", True):
         return
     cwd = payload.get("cwd") or os.getcwd()
+    verify_gate(cwd)  # tamper check on every pass — fail-visible, never blocking here
     if not common.is_git_repo(cwd):
         return
     if routing.is_shadow(cwd, config):
