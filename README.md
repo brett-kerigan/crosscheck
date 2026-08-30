@@ -70,11 +70,14 @@ Wire the three hooks into a Claude Code project's `settings.json` (`UserPromptSu
 
 ### Gating pushes (optional commit-boundary mode)
 
-A live (non-shadow) repo can additionally gate `git push`: every unpushed commit is reviewed by the
-same cross-family pipeline (keyed by patch-id, so a clean rebase re-reviews nothing), and the push
-is blocked while any open convergent finding exists — resolvable only by a human. Add a second
-`Stop` hook entry pointing at `engine/commit_hook.py` so commits are reviewed as they land (the
-gate sweeps anything missed at push time), then install the gate:
+A live (non-shadow) repo can additionally gate `git push`: every reviewable unpushed commit — one
+whose change reaches beyond ignored file types (docs-only commits are journaled as covered without
+spend) — is reviewed by the same cross-family pipeline (keyed by patch-id, so a clean rebase
+re-reviews nothing), and the push is blocked while any open convergent finding exists — resolvable
+only by a human. A commit whose review cannot complete (reviewer offline, cap reached, shadowed
+repo) blocks the push with that cause named: uncovered means blocked, never silently passed.
+Add a second `Stop` hook entry pointing at `engine/commit_hook.py` so commits are reviewed as they
+land (the gate sweeps anything missed at push time), then install the gate:
 
 ```bash
 python engine/install_gate.py <repo_root>   # writes .git/hooks/pre-push; refuses shadowed repos
@@ -110,8 +113,10 @@ This distinction is kept deliberately sharp (full map in [docs/architecture.md](
 ## Status
 
 This is a working prototype extracted from a larger personal project, published as an engineering
-portfolio piece. It is **advisory only**: it appends findings to a log and never edits the code it
-reviews. Before publishing, the engine went through a six-lens adversarial review; the findings and
+portfolio piece. The per-turn reviewer is **advisory only** — it appends findings to a log and never
+edits the code it reviews — while the opt-in commit-boundary gate holds real authority at one
+boundary: it can block a normal `git push` until a human resolves, wontfixes, or overrides the
+findings (it still never edits code, and `--no-verify` bypasses it locally, detected not prevented). Before publishing, the engine went through a six-lens adversarial review; the findings and
 fixes are documented in [HARDENING.md](HARDENING.md). Contributions and the open evaluation questions
 are in [docs/limitations.md](docs/limitations.md).
 

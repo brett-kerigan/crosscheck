@@ -40,9 +40,10 @@ _UNCOVERED_CAUSE = {
 }
 
 
-def decide(lines, cwd, config):
+def decide(lines, cwd, config, remote=None):
     root = common.repo_root(cwd)
     shas = []
+    heads = []  # each non-deletion line's pushed head, push order — attested below
     for ln in lines:
         parts = ln.split()
         if len(parts) != 4:
@@ -50,6 +51,7 @@ def decide(lines, cwd, config):
         _lref, local_sha, _rref, remote_sha = parts
         if set(local_sha) == {"0"}:
             continue  # deletion: nothing new ships
+        heads.append(local_sha)
         shas += _range_shas(cwd, local_sha, remote_sha)
     reviewed = commit_hook.reviewed_patch_ids(root)
     swept = {}
@@ -92,7 +94,12 @@ def decide(lines, cwd, config):
                 f"  python engine/resolve.py override {root} \"<reason>\"")
         return 1, head + "\n" + rows + acts
     with open(ATTESTATIONS, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"repo_root": root, "n_commits": len(shas),
+        # remote + local_sha per spec §3; local_shas keeps EVERY pushed head so the
+        # attestation-gap detector (commit_hook.check_attestation_gap) can verify each
+        # remote-tracking ref of a multi-branch push, not just the last line's.
+        f.write(json.dumps({"repo_root": root, "remote": remote,
+                            "local_sha": heads[-1] if heads else None,
+                            "local_shas": heads, "n_commits": len(shas),
                             "override_id": (override or {}).get("override_id"),
                             "ts": time.strftime("%Y-%m-%d %H:%M:%S")},
                            ensure_ascii=False) + "\n")
@@ -104,8 +111,10 @@ def decide(lines, cwd, config):
 def main():
     try:
         config = routing.load_config()
+        # pre-push hooks receive argv: <remote name> <remote url>
+        remote = sys.argv[1] if len(sys.argv) > 1 else None
         code, msg = decide([ln for ln in sys.stdin.read().splitlines() if ln.strip()],
-                           os.getcwd(), config)
+                           os.getcwd(), config, remote=remote)
         print(msg, file=sys.stderr)
         sys.exit(code)
     except SystemExit:

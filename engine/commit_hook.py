@@ -68,6 +68,74 @@ def verify_gate(cwd):
     return False
 
 
+def check_attestation_gap(cwd):
+    """Attestation-gap detection (spec §3), the GATE-TAMPER pattern's sibling: for a
+    GATED repo, every remote-tracking head must be attested — equal to an attested pushed
+    head, or made entirely of commits some attested push carried (rev-list ancestry
+    against the UNION of attested local_shas; the union, not only the last row, so a
+    multi-branch repo does not false-alarm). A head carrying commits no attestation
+    covers means a push bypassed the gate (--no-verify, or a push from an ungated
+    clone): emit GATE-GAP, latch health.json per-repo (session_hook warns every
+    session). A later clean pass — an attested push whose head covers the remote —
+    clears the latch. Detection, never prevention. Returns False when a gap is found."""
+    import push_gate  # lazy: push_gate imports commit_hook at module load
+    root = common.repo_root(cwd)
+    try:
+        with open(install_gate.GATE_INSTALLS, encoding="utf-8") as f:
+            gated = root in json.load(f)
+    except Exception:
+        gated = False
+    if not gated:
+        return True  # not a gated repo: nothing was promised, nothing to detect
+    attested = []
+    if os.path.isfile(push_gate.ATTESTATIONS):
+        with open(push_gate.ATTESTATIONS, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if row.get("repo_root") != root:
+                    continue
+                attested += (row.get("local_shas")
+                             or ([row["local_sha"]] if row.get("local_sha") else []))
+    # Keep only shas git still knows: a pruned or rewritten attested sha would make
+    # rev-list die — and common.git would swallow the death into a silent PASS, the
+    # wrong failure direction for a detector.
+    attested = [a for a in dict.fromkeys(attested)
+                if _git(cwd, "rev-parse", "--verify", "--quiet", a + "^{commit}").strip()]
+    if not attested:
+        return True  # nothing attested yet (fresh install, legacy rows): no baseline
+    gaps = []
+    for line in _git(cwd, "for-each-ref", "refs/remotes",
+                     "--format=%(objectname) %(refname:short)", big=True).splitlines():
+        parts = line.split(None, 1)
+        if not parts:
+            continue
+        head, name = parts[0], (parts[1] if len(parts) > 1 else parts[0])
+        # non-empty => the head reaches commits reachable from NO attested pushed head
+        if _git(cwd, "rev-list", "-n", "1", head, "--not", *attested, big=True).strip():
+            gaps.append(name)
+    try:
+        with open(HEALTH, encoding="utf-8") as f:
+            h = json.load(f)
+    except Exception:
+        h = {}
+    latches = h.get("gate_gap") if isinstance(h.get("gate_gap"), dict) else {}
+    if gaps:
+        stream.emit("GATE-GAP", f"⚠ remote head(s) {', '.join(sorted(gaps))} in {root} carry "
+                    f"commits no attested gated push recorded — a push bypassed the gate "
+                    f"(--no-verify, or an ungated clone). Detected, not prevented.",
+                    repo_root=root, refs=sorted(gaps))
+        latches[root] = time.strftime("%Y-%m-%d %H:%M:%S")
+        _stamp_health(gate_gap=latches)
+        return False
+    if root in latches:
+        del latches[root]
+        _stamp_health(gate_gap=latches)
+    return True
+
+
 def _parents(cwd, sha):
     line = _git(cwd, "rev-list", "--parents", "-n", "1", sha).strip()
     return line.split()[1:] if line else []
@@ -290,6 +358,41 @@ def _mark_commit_duplicates(task_id, repo_root):
                 break
 
 
+def finalize_commit_review(task, outcome, source):
+    """The ONE place a completed commit review becomes coverage — used by review_commit
+    (the synchronous path) and by stop_hook.drain_queue (a parked commit job that drains
+    later must finalize identically, or its patch-id stays uncovered and the gate
+    re-reviews and re-spends the same commit at push time). Steps, in order:
+
+    1. reclassify a degraded review: a planned seat that errored or returned no
+       parseable verdict is NOT a completed cross-family review, so the journal says
+       review_error (uncovered — the frontier/sweep retries, the gate blocks naming the
+       cause). Per-turn callers keep the plain "audited" outcome; the reclassification
+       is the commit adapter's alone (review_core stays free of behavior flags).
+    2. duplicate classification against older open findings (never silent);
+    3. the (repo_root, patch_id) journal row;
+    4. regenerate findings.html (guarded — the view never degrades the caller)."""
+    root = common.repo_root(task["cwd"])
+    if (outcome.get("status") == "audited"
+            and (outcome.get("n_errors", 0)
+                 or outcome.get("n_parsed", outcome.get("n_runs", 0))
+                 < outcome.get("n_runs", 0))):
+        outcome = dict(outcome, status="review_error")
+    if outcome.get("n_flagged"):
+        _mark_commit_duplicates(task["task_id"], root)
+    with open(COMMIT_REVIEWS, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"patch_id": source.get("patch_id"), "sha": source.get("commit"),
+                            "task_id": task["task_id"], "repo_root": root,
+                            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "outcome": outcome.get("status")}, ensure_ascii=False) + "\n")
+    try:  # same contract as resolve._rerender: absence or failure of the view is not ours
+        import findings_view
+        findings_view.render()
+    except Exception:
+        pass
+    return outcome
+
+
 def review_commit(cwd, sha, config, reviewed=None):
     root = common.repo_root(cwd)
     pid = patch_id(cwd, sha)
@@ -304,6 +407,7 @@ def review_commit(cwd, sha, config, reviewed=None):
         artifact, changed = collect_commit_artifact(cwd, sha, config)
         task = {"task_id": task_id, "cwd": cwd, "prompt": msg, "session_id": "commit",
                 "task_type": routing.derive_task_type(msg, changed, cwd, config)}
+        source = {"trigger": "commit", "commit": sha, "patch_id": pid}
         outcome = {"status": "skipped-no-artifact"}
         if artifact:
             os.makedirs(ARTIFACTS, exist_ok=True)
@@ -315,27 +419,9 @@ def review_commit(cwd, sha, config, reviewed=None):
                 # the file findings.html renders is byte-identical to what the seats
                 # received, truncation marker included. Never the raw oversized diff.
                 f.write(seats._fit_to_budget(artifact, caps.get("change_chars", 40000)))
-            outcome = review_core.review(task, artifact, config,
-                                         source={"trigger": "commit", "commit": sha,
-                                                 "patch_id": pid, "artifact_path": art_path})
-            if (outcome.get("status") == "audited"
-                    and (outcome.get("n_errors", 0)
-                         or outcome.get("n_parsed", outcome.get("n_runs", 0))
-                         < outcome.get("n_runs", 0))):
-                # A planned seat errored or returned no parseable verdict: that is NOT a
-                # completed cross-family review, and it must never cover the patch-id.
-                # Journal review_error (uncovered) so the frontier/sweep retries and the
-                # gate blocks with the cause named. Per-turn callers keep the plain
-                # "audited" outcome — the reclassification is the commit adapter's alone.
-                outcome = dict(outcome, status="review_error")
-            if outcome.get("n_flagged"):
-                _mark_commit_duplicates(task_id, root)
-        with open(COMMIT_REVIEWS, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"patch_id": pid, "sha": sha, "task_id": task_id,
-                                "repo_root": root,
-                                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                "outcome": outcome.get("status")}, ensure_ascii=False) + "\n")
-        return outcome
+            source["artifact_path"] = art_path
+            outcome = review_core.review(task, artifact, config, source=source)
+        return finalize_commit_review(task, outcome, source)
     finally:
         _release_claim(claim_fd, root, pid)
 
@@ -348,19 +434,12 @@ def run_frontier(cwd, config, cap=50):
     pending = [s for s in _git(cwd, "rev-list", "HEAD", "--not", "--remotes",
                                "--reverse").splitlines()
                if s.strip() and patch_id(cwd, s) not in reviewed][:cap]
-    ran = False
     for sha in pending:
+        # finalize_commit_review (inside review_commit) journals and re-renders the
+        # findings page per completed review — no separate batch render needed here.
         out = review_commit(cwd, sha, config, reviewed=reviewed)
-        if out is not None:
-            ran = True
-            if out.get("status") in COVERED_OUTCOMES:
-                reviewed.add(patch_id(cwd, sha))
-    if ran:
-        try:  # same contract as resolve._rerender: the view's absence or failure
-            import findings_view  # never degrades the observer (exit 0, no output)
-            findings_view.render()
-        except Exception:
-            pass
+        if out is not None and out.get("status") in COVERED_OUTCOMES:
+            reviewed.add(patch_id(cwd, sha))
     return len(pending)
 
 
@@ -374,6 +453,7 @@ def main():
         return
     cwd = payload.get("cwd") or os.getcwd()
     verify_gate(cwd)  # tamper check on every pass — fail-visible, never blocking here
+    check_attestation_gap(cwd)  # attestation-gap check rides with it, same identity
     if not common.is_git_repo(cwd):
         return
     if routing.is_shadow(cwd, config):

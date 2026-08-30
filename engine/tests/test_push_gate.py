@@ -11,10 +11,14 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import types
+
 import commit_hook  # noqa: E402
 import common  # noqa: E402
+import install_gate  # noqa: E402
 import push_gate  # noqa: E402
 import resolve  # noqa: E402
+import review_core  # noqa: E402
 import routing  # noqa: E402
 import stream  # noqa: E402
 from test_commit_collect import CFG, _commit, _git, _repo  # noqa: E402
@@ -269,3 +273,84 @@ def test_previously_parked_sha_is_retried_and_success_unblocks(tmp_path, monkeyp
     code, msg = push_gate.decide([_line(sha)], d, CFG)
     assert retried == [sha]  # the parked sha was genuinely re-reviewed by the sweep
     assert code == 0 and "push allowed" in msg
+
+
+# --- (i) attestation records the pushed head; gap detection catches --no-verify ----------
+
+def test_attestation_gap_detection(tmp_path, monkeypatch):
+    # Spec §3: attestations carry {remote, local_sha, ...}, and for a gated repo a
+    # remote-tracking head made of commits no attested push recorded means a push
+    # bypassed the gate (--no-verify, foreign clone) — GATE-GAP, health latch, session
+    # warning (the GATE-TAMPER pattern). A normal attested push stays silent, and a
+    # later attested push that carries the head clears the latch.
+    _isolate(tmp_path, monkeypatch)
+    monkeypatch.setattr(install_gate, "GATE_INSTALLS", str(tmp_path / "gate_installs.json"))
+    monkeypatch.setattr(commit_hook, "HEALTH", str(tmp_path / "health.json"))
+    events = []
+    monkeypatch.setattr(stream, "emit", lambda kind, line, **f: events.append(kind))
+    d = _repo(tmp_path); s1 = _commit(d, "a.py", "x = 1\n", "one")
+    root = common.repo_root(d)
+    remote = str(tmp_path / "origin.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True, capture_output=True)
+    _git(d, "remote", "add", "origin", remote)
+    _git(d, "push", "-q", "origin", "main")  # no pre-push hook installed here: safe
+    with open(tmp_path / "gate_installs.json", "w", encoding="utf-8") as f:
+        json.dump({root: {"shim_sha256": "n/a for this test", "ts": "t"}}, f)  # gated repo
+    _journal(d, s1)
+    code, _msg = push_gate.decide([f"refs/heads/main {s1} refs/heads/main {Z40}"], d, CFG,
+                                  remote="origin")
+    assert code == 0
+    att = json.loads(open(push_gate.ATTESTATIONS, encoding="utf-8").read().splitlines()[-1])
+    assert att["remote"] == "origin" and att["local_sha"] == s1  # the spec's fields
+    assert commit_hook.check_attestation_gap(d) is True  # attested push: silent
+    assert "GATE-GAP" not in events
+    s2 = _commit(d, "b.py", "y = 2\n", "sneak")
+    _git(d, "push", "-q", "--no-verify", "origin", "main")  # the bypass under detection
+    assert commit_hook.check_attestation_gap(d) is False
+    assert "GATE-GAP" in events
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root in health["gate_gap"]
+    _journal(d, s2)  # a later attested push carrying the head is the remedy
+    code, _msg = push_gate.decide([f"refs/heads/main {s2} refs/heads/main {s1}"], d, CFG,
+                                  remote="origin")
+    assert code == 0
+    assert commit_hook.check_attestation_gap(d) is True
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root not in health.get("gate_gap", {})
+
+
+def test_gap_check_skips_ungated_repo_and_empty_baseline(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    monkeypatch.setattr(install_gate, "GATE_INSTALLS", str(tmp_path / "gate_installs.json"))
+    monkeypatch.setattr(commit_hook, "HEALTH", str(tmp_path / "health.json"))
+    events = []
+    monkeypatch.setattr(stream, "emit", lambda kind, line, **f: events.append(kind))
+    d = _repo(tmp_path); _commit(d, "a.py", "x = 1\n", "one")
+    remote = str(tmp_path / "origin.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True, capture_output=True)
+    _git(d, "remote", "add", "origin", remote)
+    _git(d, "push", "-q", "origin", "main")
+    assert commit_hook.check_attestation_gap(d) is True  # not gated: nothing promised
+    with open(tmp_path / "gate_installs.json", "w", encoding="utf-8") as f:
+        json.dump({common.repo_root(d): {"shim_sha256": "x", "ts": "t"}}, f)
+    assert commit_hook.check_attestation_gap(d) is True  # gated, but nothing attested yet
+    assert events == []
+
+
+# --- (j) a sweep that ran a review leaves a fresh findings page ---------------------------
+
+def test_sweep_that_reviews_rerenders_findings_view(tmp_path, monkeypatch):
+    # The block/pass message points the human at findings.html, so a sweep that ran any
+    # review must leave the page fresh. The render rides in
+    # commit_hook.finalize_commit_review, which every swept review passes through.
+    _isolate(tmp_path, monkeypatch)
+    monkeypatch.setattr(review_core, "review",
+                        lambda task, artifact, config, source=None:
+                        {"status": "audited", "n_flagged": 0})
+    renders = []
+    fake = types.ModuleType("findings_view")
+    fake.render = lambda: renders.append(1)
+    monkeypatch.setitem(sys.modules, "findings_view", fake)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
+    code, _msg = push_gate.decide([_line(sha)], d, CFG)
+    assert code == 0 and renders == [1]

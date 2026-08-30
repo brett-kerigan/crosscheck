@@ -56,8 +56,9 @@ the same pipeline one point of authority, placed where work becomes shared: `git
 - **Coverage is keyed by patch-id, not sha.** `git patch-id --stable` is computed over the plain
   plumbing presentation of the change (`git diff-tree -p`, no rename/copy detection — the
   presentation git's own patch-id machinery assumes). The unit of review is the change itself: a
-  clean rebase or cherry-pick keeps its review; an amend or squash is a new shipping unit and is
-  re-reviewed.
+  clean rebase or cherry-pick keeps its review; a content-changing amend or squash is a new
+  shipping unit and is re-reviewed (a rewrite that leaves the diff byte-equal — a message-only
+  amend — keeps its review, because the shipping content is unchanged).
 - **The push gate is definitional, not behavioral.** `push_gate.py` (a pre-push hook installed by
   `install_gate.py`) blocks while any open convergent finding exists for the repo, sweeps
   unreviewed commits through the same review synchronously at push time, and **fails closed**: an

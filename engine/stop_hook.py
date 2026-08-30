@@ -16,6 +16,7 @@ STATE = os.path.join(BASE_DIR, "state")
 QUEUE = os.path.join(BASE_DIR, "queue")
 
 sys.path.insert(0, BASE_DIR)
+import commit_hook  # noqa: E402
 import encyclopedia  # noqa: E402
 import review_core  # noqa: E402
 import routing  # noqa: E402
@@ -273,6 +274,12 @@ def drain_queue(config, max_jobs=2):
                                          job.get("source"))
             _append(TASKS, {"task_id": job["task"]["task_id"], "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
                             "stage": "drain", "task_type": job["task"]["task_type"], **outcome})
+            if job.get("source"):
+                # A drained COMMIT review must finalize as a commit review — journal its
+                # (repo_root, patch_id) coverage row, classify duplicates, re-render —
+                # via the same finalizer review_commit uses. Without it the patch-id
+                # stays uncovered and the push gate re-reviews (re-spends) the commit.
+                commit_hook.finalize_commit_review(job["task"], outcome, job["source"])
         except Exception:
             pass
 

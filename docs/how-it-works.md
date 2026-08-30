@@ -120,8 +120,10 @@ point of authority around the same pipeline:
   `commit_reviews.jsonl` under `git patch-id --stable`, computed from the plain plumbing
   presentation of the change (`git diff-tree -p` with no rename/copy detection — the presentation
   git's own patch-id machinery assumes, so the id survives rebase and cherry-pick). A clean
-  rebase therefore re-reviews nothing; an amend or squash produces a new patch-id and is reviewed
-  as the new shipping unit.
+  rebase therefore re-reviews nothing; a content-changing amend or squash produces a new patch-id
+  and is reviewed as the new shipping unit (a rewrite that leaves the diff identical — a
+  message-only amend, a squash of already-reviewed content into one equal diff — keeps its
+  patch-id and its review).
 - **The gated push (`push_gate.py`).** A pre-push hook installed by
   `python engine/install_gate.py <repo_root>`. At `git push` it sweeps any straggler commits
   through the same review synchronously, then blocks while any `open` convergent finding exists
@@ -137,7 +139,11 @@ point of authority around the same pipeline:
   delete the shim in agent-writable `.git/`. What crosscheck does is notice — the shim's sha256
   is verified against the engine-side registry (`gate_installs.json`) on every pass, and a
   mismatch or deletion emits a `GATE-TAMPER` stream event, degrades `health.json`, and warns at
-  every session start. The enforcement ceiling lives outside this repo: a harness deny rule on
+  every session start. An attestation gap is detected the same way: each gated pass records the
+  pushed head (`remote`, `local_sha`) in `push_attestations.jsonl`, and a remote-tracking head
+  found carrying commits no attested push recorded — a `--no-verify` bypass, or a push from an
+  ungated clone — raises `GATE-GAP` with the same per-repo health latch and session warning.
+  The enforcement ceiling lives outside this repo: a harness deny rule on
   `git push --no-verify` and a server-side pre-receive mirror.
 
 Shadow mode is incompatible with commit-boundary mode (`install_gate.py` refuses a shadowed repo:

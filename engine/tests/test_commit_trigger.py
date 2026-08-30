@@ -1,7 +1,7 @@
 """Trigger main loop + coverage journal: frontier walk, patch-id keying, torn-journal
 tolerance, in-flight claims, observer identity. review_core.review is mocked — no seats,
 no spend (except the seat-error test, which mocks seats.run_seat under the real core)."""
-import inspect, io, json, os, subprocess, sys, time
+import inspect, io, json, os, subprocess, sys, time, types
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import commit_hook, common, review_core, seats, stop_hook, stream  # noqa: E402
 from test_commit_collect import CFG, _commit, _git, _repo  # noqa: E402
@@ -258,6 +258,7 @@ def test_drain_queue_passes_commit_source_through(tmp_path, monkeypatch):
     monkeypatch.setattr(review_core, "review", fake_review)
     monkeypatch.setattr(stop_hook, "QUEUE", str(tmp_path / "queue"))
     monkeypatch.setattr(stop_hook, "TASKS", str(tmp_path / "tasks.jsonl"))
+    monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "cr.jsonl"))
     monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
     os.makedirs(tmp_path / "queue")
     src = {"trigger": "commit", "commit": "abc", "patch_id": "p1",
@@ -271,6 +272,40 @@ def test_drain_queue_passes_commit_source_through(tmp_path, monkeypatch):
             json.dump(job, f)
     stop_hook.drain_queue({"daily_cap_usd": 3.0, "repos": {}})
     assert seen == [("t_turn", None), ("t_commit", src)]
+
+
+def test_drained_commit_job_finalizes_as_commit_review(tmp_path, monkeypatch):
+    # A parked commit review that later drains must become COVERAGE, not just a TASKS
+    # row: journal row keyed by its patch-id (success outcome), duplicate classification,
+    # and a re-rendered page — all via commit_hook.finalize_commit_review, the same
+    # finalizer the synchronous path uses. Without it the patch-id stays uncovered and
+    # the gate re-reviews (and re-spends) the same commit at push time.
+    monkeypatch.setattr(review_core, "review",
+                        lambda task, artifact, config, source=None:
+                        {"status": "audited", "n_flagged": 0})
+    monkeypatch.setattr(stop_hook, "QUEUE", str(tmp_path / "queue"))
+    monkeypatch.setattr(stop_hook, "TASKS", str(tmp_path / "tasks.jsonl"))
+    monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "cr.jsonl"))
+    monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
+    renders = []
+    fake = types.ModuleType("findings_view")
+    fake.render = lambda: renders.append(1)
+    monkeypatch.setitem(sys.modules, "findings_view", fake)
+    os.makedirs(tmp_path / "queue")
+    src = {"trigger": "commit", "commit": "c" * 40, "patch_id": "p_drained",
+           "artifact_path": "artifacts/t_c1.diff"}
+    job = {"task": {"task_id": "t_c1", "cwd": str(tmp_path), "task_type": "logic"},
+           "artifact": "diff --git a/a.py b/a.py\n+x", "source": src}
+    with open(tmp_path / "queue" / "j.json", "w", encoding="utf-8") as f:
+        json.dump(job, f)
+    stop_hook.drain_queue({"daily_cap_usd": 3.0, "repos": {}})
+    rows = [json.loads(ln) for ln in open(tmp_path / "cr.jsonl", encoding="utf-8")]
+    assert len(rows) == 1
+    assert rows[0]["patch_id"] == "p_drained" and rows[0]["sha"] == "c" * 40
+    assert rows[0]["outcome"] == "audited" and rows[0]["task_id"] == "t_c1"
+    root = common.repo_root(str(tmp_path))
+    assert "p_drained" in commit_hook.reviewed_patch_ids(root)  # covered now
+    assert renders == [1]  # page regenerated
 
 
 def test_run_frontier_skips_pushed_commits(tmp_path, monkeypatch):

@@ -53,6 +53,13 @@ def main():
     for _repo in sorted(_tampers):
         print(f"⚠ GATE-TAMPER: pre-push shim modified or missing in "
               f"{_repo} — reinstall with engine/install_gate.py")
+    # gate_gap: per-repo latch stamped by commit_hook.check_attestation_gap — a remote
+    # head carrying commits no attested push recorded (a --no-verify bypass, detected).
+    _g = _h.get("gate_gap")
+    for _repo in sorted(_g if isinstance(_g, dict) else {}):
+        print(f"⚠ GATE-GAP: a push to {_repo} bypassed the gate — its remote head carries "
+              f"commits no attested push recorded (--no-verify?). "
+              f"See engine/push_attestations.jsonl.")
     try:
         config = routing.load_config()
     except Exception:
