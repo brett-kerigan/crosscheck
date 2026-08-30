@@ -10,7 +10,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 MODULES = ["common", "models", "routing", "seats", "stream", "encyclopedia",
-           "prompt_hook", "stop_hook", "session_hook", "canary", "resolve"]
+           "prompt_hook", "stop_hook", "session_hook", "canary", "resolve",
+           "review_core", "commit_hook", "push_gate", "install_gate", "findings_view"]
 
 
 def test_all_modules_import():

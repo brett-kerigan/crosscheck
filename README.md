@@ -68,6 +68,32 @@ Wire the three hooks into a Claude Code project's `settings.json` (`UserPromptSu
 `shadow: false` per repo in `engine/config.json` to spend real money. See
 [docs/how-it-works.md](docs/how-it-works.md) for the wiring detail.
 
+### Gating pushes (optional commit-boundary mode)
+
+A live (non-shadow) repo can additionally gate `git push`: every unpushed commit is reviewed by the
+same cross-family pipeline (keyed by patch-id, so a clean rebase re-reviews nothing), and the push
+is blocked while any open convergent finding exists — resolvable only by a human. Add a second
+`Stop` hook entry pointing at `engine/commit_hook.py` so commits are reviewed as they land (the
+gate sweeps anything missed at push time), then install the gate:
+
+```bash
+python engine/install_gate.py <repo_root>   # writes .git/hooks/pre-push; refuses shadowed repos
+```
+
+When the gate blocks, read the generated `engine/findings.html`, then act through `resolve.py`
+(the findings file's only write path):
+
+```bash
+python engine/resolve.py <finding_id>                      # mark resolved (optional reason)
+python engine/resolve.py <finding_id> wontfix "<reason>"   # dismissal requires a logged reason
+python engine/resolve.py override <repo_root> "<reason>"   # single-use, recorded gate bypass
+```
+
+Scope, honestly: locally this is deterrence + detection — `git push --no-verify` bypasses the hook,
+and tampering with it is detected and warned, not prevented. Real enforcement is a harness deny
+rule on `--no-verify` plus a server-side pre-receive mirror (see
+[docs/how-it-works.md](docs/how-it-works.md)).
+
 ## What is proven vs. what is a case study
 
 This distinction is kept deliberately sharp (full map in [docs/architecture.md](docs/architecture.md)):
