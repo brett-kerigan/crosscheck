@@ -8,6 +8,10 @@ from test_io_layer import VERDICT  # noqa: E402
 LEGACY_KEYS = {"finding_id", "ts", "task_id", "cwd", "repo_root", "task_type",
                "n_convergent", "seats", "location", "mechanism", "status"}
 
+# The audit record's schema, EXACTLY, for the same reason.
+AUDIT_KEYS = {"task_id", "task_type", "truncated", "escalation_enabled",
+              "singleton_escalated", "escalation_seat", "results"}
+
 def _fake_seats(results_log, packets_log=None):
     # VERDICT's mechanism is the contentless "m", which _same_defect refuses to corroborate
     # (empty TF-IDF vector, by design) — give both seats a real mechanism so they converge.
@@ -85,6 +89,70 @@ def test_source_stamp_lands_on_finding_rows(tmp_path, monkeypatch):
     assert row["status"] == "open"        # collision refused
     assert row["task_id"] == "t_eq1"      # collision refused
     assert set(row) == LEGACY_KEYS | {"trigger", "commit", "patch_id", "artifact_path"}
+
+def _scripted_seats(script, calls):
+    """Seat fake that returns script[i] as the i-th call's parsed verdict (None = clean)."""
+    def fake_run_seat(seat, packet, task_id, config, repo=None):
+        calls.append(seat)
+        parsed = script[len(calls) - 1]
+        return {"seat": seat, "model": "fake-" + seat,
+                "parsed": dict(parsed) if parsed else parsed,
+                "in_tokens": 1, "out_tokens": 1, "cost_est_usd": 0.0}
+    return fake_run_seat
+
+
+def test_singleton_escalation_calls_missing_family_and_reconverges(tmp_path, monkeypatch):
+    # Exactly ONE claimant among the initial seats -> the claim's missing-family seat is
+    # pulled in and convergence RE-RUNS over all three results. The claimant is mini, so
+    # the extra call is gemini; its corroboration makes the flag cross-family.
+    claim = {"bug_found": True,
+             "location": {"file": "a.py", "function": "f", "line": 3},
+             "defect_type": "incorrect_logic", "defect_subject": "x",
+             "mechanism": "the comparison operator is reversed so it returns the lower score",
+             "confidence": "high"}
+    clean = {"bug_found": False, "location": None, "defect_type": None,
+             "defect_subject": None, "mechanism": None, "confidence": "high"}
+    calls = []
+    monkeypatch.setattr(seats, "run_seat", _scripted_seats([claim, clean, claim], calls))
+    monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
+    monkeypatch.setattr(review_core, "FINDINGS", str(tmp_path / "findings.jsonl"))
+    monkeypatch.setattr(review_core, "AUDITS_DIR", str(tmp_path / "audits"))
+    out = review_core.review(_task(tmp_path), ARTIFACT, _config())
+    assert calls == ["mini", "gemini", "gemini"]  # the escalation call actually happened
+    assert out["status"] == "audited" and out["n_runs"] == 3
+    assert out["singleton_escalated"] is True and out["n_flagged"] == 1
+    audit_rec = json.loads(open(tmp_path / "audits" / "t_eq1.json").read())
+    assert set(audit_rec) == AUDIT_KEYS  # exact key set: nothing added, nothing dropped
+    assert audit_rec["singleton_escalated"] is True
+    assert audit_rec["escalation_seat"] == "gemini"
+    assert audit_rec["escalation_enabled"] is True
+    assert len(audit_rec["results"]) == 3
+    assert [r["seat"] for r in audit_rec["results"]] == ["mini", "gemini", "gemini"]
+    row = json.loads(open(tmp_path / "findings.jsonl").read().splitlines()[0])
+    assert row["n_convergent"] == 2 and row["seats"] == ["gemini", "mini"]
+
+
+def test_packet_carries_project_context_and_budget_truncation(tmp_path, monkeypatch):
+    calls, packets = [], []
+    monkeypatch.setattr(seats, "run_seat", _fake_seats(calls, packets))
+    monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
+    monkeypatch.setattr(review_core, "FINDINGS", str(tmp_path / "findings.jsonl"))
+    monkeypatch.setattr(review_core, "AUDITS_DIR", str(tmp_path / "audits"))
+    with open(tmp_path / "CLAUDE.md", "w", encoding="utf-8") as f:
+        f.write("PROJECT-CTX-MARKER: repo conventions live here\n")
+    big = "diff --git a/a.py b/a.py\n" + "\n".join(f"+line {i}" for i in range(400))
+    cfg = _config()
+    cfg["packet_caps"]["change_chars"] = 1200
+    out = review_core.review(_task(tmp_path), big, cfg)
+    assert out["truncated"] is True
+    audit_rec = json.loads(open(tmp_path / "audits" / "t_eq1.json").read())
+    assert set(audit_rec) == AUDIT_KEYS and audit_rec["truncated"] is True
+    assert packets
+    for p in packets:
+        assert "PROJECT-CTX-MARKER" in p            # project context reaches every seat
+        assert "[REVIEW PACKET TRUNCATED" in p      # the budget cut is marked, not silent
+        assert "+line 399" not in p                 # and the over-budget tail really went
+
 
 def test_park_path_keeps_commit_identity_in_queue_record(tmp_path, monkeypatch):
     # A parked commit review must come back as a COMMIT review when it drains: the queue

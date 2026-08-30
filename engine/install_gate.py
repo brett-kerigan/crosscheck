@@ -21,13 +21,17 @@ import common  # noqa: E402
 import routing  # noqa: E402
 
 GATE_INSTALLS = os.path.join(BASE_DIR, "gate_installs.json")
+HEALTH = os.path.join(BASE_DIR, "health.json")
 SHIM_MARK = "crosscheck push gate"
 
 
 def shim_text():
+    # sys.executable is BAKED at install time: a bare `python` may not exist on PATH
+    # (macOS ships python3 only) or resolve to a different interpreter/env at push time —
+    # and a gate that cannot start is a push that silently isn't gated.
     return ("#!/bin/sh\n"
             f"# {SHIM_MARK} — installed by engine/install_gate.py; do not edit\n"
-            f"exec python \"{os.path.join(BASE_DIR, 'push_gate.py')}\" \"$@\"\n")
+            f"exec \"{sys.executable}\" \"{os.path.join(BASE_DIR, 'push_gate.py')}\" \"$@\"\n")
 
 
 def hook_path(repo_root):
@@ -47,6 +51,26 @@ def _write_registry(reg):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(reg, f, ensure_ascii=False, indent=1)
     os.replace(tmp, GATE_INSTALLS)
+
+
+def _clear_tamper():
+    """A successful (re)install ends the tamper state, so the latch must clear — the
+    GATE-TAMPER warning's own printed remedy IS this reinstall, and a warning that
+    survives its remedy trains humans to ignore it. Other health fields are untouched."""
+    try:
+        with open(HEALTH, encoding="utf-8") as f:
+            h = json.load(f)
+    except Exception:
+        return
+    if "gate_tamper" not in h and "gate_tamper_repo" not in h:
+        return
+    h.pop("gate_tamper", None)
+    h.pop("gate_tamper_repo", None)
+    try:
+        with open(HEALTH, "w", encoding="utf-8") as f:
+            json.dump(h, f)
+    except Exception:
+        pass
 
 
 def install(repo_root, config=None):
@@ -75,6 +99,7 @@ def install(repo_root, config=None):
     reg[root] = {"shim_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                  "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
     _write_registry(reg)
+    _clear_tamper()  # the install succeeded: the reinstall remedy ends the tamper warning
     print(f"crosscheck gate installed: {hook}")
     print(f"registered (shim sha256) in {GATE_INSTALLS} — the registry, not .git/, "
           f"is the authority on which repos are gated")
