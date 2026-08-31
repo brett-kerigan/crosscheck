@@ -294,43 +294,88 @@ def _claim_path(repo_root, pid):
     return os.path.join(CLAIMS, key + ".claim")
 
 
+def _claim_holder_pid(path):
+    """The pid recorded in a claim file, or None (empty, torn, or legacy content)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return int(json.loads(f.read())["pid"])
+    except Exception:
+        return None
+
+
+def _pid_alive(pid):
+    """Is this pid a running process? PermissionError means it EXISTS but is someone
+    else's — alive. Only a definite lookup failure counts as dead; anything unprovable
+    honors the claim (the safe failure direction for an exclusivity arbiter)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except Exception:
+        return True  # PermissionError et al.: exists, or cannot prove death
+    return True
+
+
+def _claim_is_stale(path):
+    """A claim is a crash leftover only when BOTH hold: mtime past CLAIM_STALE_S AND the
+    recorded holder pid is not alive (QA round 4: a review legitimately running longer
+    than the window had its claim broken on mtime alone and was double-spent). A claim
+    file with no readable pid — torn write, legacy format — falls back to mtime alone:
+    aliveness is unknowable, and honoring it forever would wedge the patch."""
+    try:
+        if time.time() - os.path.getmtime(path) <= CLAIM_STALE_S:
+            return False
+    except OSError:
+        return False  # raced with the holder releasing it — treat as held
+    holder = _claim_holder_pid(path)
+    return holder is None or not _pid_alive(holder)
+
+
 def _claim(repo_root, pid):
     """Exclusive in-flight claim on (repo_root, patch_id) — round-2 #9 closure. Two
-    concurrent triggers (two sessions' Stop hooks, or a trigger racing the push sweep)
-    must not both spend seats on one patch: O_CREAT|O_EXCL is the atomic arbiter. Returns
-    the claim fd, or None when a live concurrent reviewer holds it (caller skips — the
-    journal, not the claim, is coverage, so the frontier/gate naturally re-checks). A
-    claim older than CLAIM_STALE_S is a crash leftover and is broken, not honored."""
+    concurrent triggers (two sessions' Stop hooks, a trigger racing the push sweep, or
+    the queue drain) must not both spend seats on one patch: O_CREAT|O_EXCL is the
+    atomic arbiter. Returns the claim fd, or None when a live concurrent reviewer holds
+    it (caller skips — the journal, not the claim, is coverage, so the frontier/gate
+    naturally re-checks). The file records {pid, start_ts}; _claim_is_stale breaks only
+    genuinely dead holders' claims."""
     path = _claim_path(repo_root, pid)
     os.makedirs(CLAIMS, exist_ok=True)
     for _ in range(2):  # second attempt only after breaking a stale claim
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            try:
-                if time.time() - os.path.getmtime(path) > CLAIM_STALE_S:
-                    os.unlink(path)  # crash leftover: break it and take the claim
-                    continue
-            except OSError:
-                pass  # raced with the holder releasing it — treat as held
+            if _claim_is_stale(path):
+                try:
+                    os.unlink(path)  # dead holder: break it and take the claim
+                except OSError:
+                    pass  # raced with another breaker — the retry arbitrates
+                continue
             return None
         try:
-            os.write(fd, f"{os.getpid()} {time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode())
+            os.write(fd, json.dumps({"pid": os.getpid(),
+                                     "start_ts": time.strftime("%Y-%m-%d %H:%M:%S")},
+                                    ensure_ascii=False).encode("utf-8"))
         except OSError:
-            pass  # claim content is debug info only; the file's existence is the claim
+            pass  # unreadable content degrades to the mtime-only stale rule
         return fd
     return None
 
 
 def _release_claim(fd, repo_root, pid):
+    """Read-check-unlink: unlink only while the file still records OUR pid. After a
+    takeover (another process deemed this claim stale, broke it, and re-claimed), a
+    blind unlink would silently destroy the new owner's exclusivity."""
     try:
         os.close(fd)
     except OSError:
         pass
-    try:
-        os.unlink(_claim_path(repo_root, pid))
-    except OSError:
-        pass
+    path = _claim_path(repo_root, pid)
+    if _claim_holder_pid(path) == os.getpid():
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def _mark_commit_duplicates(task_id, repo_root):

@@ -230,6 +230,70 @@ def test_fresh_claim_prevents_review_stale_claim_does_not(tmp_path, monkeypatch)
     assert not os.path.exists(claim)                       # and released afterwards
 
 
+def test_old_claim_with_live_pid_is_honored_not_broken(tmp_path, monkeypatch):
+    # QA round 4 blocker: a review legitimately running longer than CLAIM_STALE_S had its
+    # claim broken on mtime alone and a second reviewer double-spent the same patch.
+    # Stale-break now requires BOTH: mtime past CLAIM_STALE_S AND the recorded pid dead.
+    calls = []
+    _isolate(tmp_path, monkeypatch, calls)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
+    pid = commit_hook.patch_id(d, sha)
+    claim = commit_hook._claim_path(common.repo_root(d), pid)
+    os.makedirs(os.path.dirname(claim), exist_ok=True)
+    with open(claim, "w", encoding="utf-8") as f:  # a LIVE holder (this very process)
+        json.dump({"pid": os.getpid(), "start_ts": "2026-08-29 10:00:00"}, f)
+    old = time.time() - commit_hook.CLAIM_STALE_S - 60
+    os.utime(claim, (old, old))                            # old, but the holder is alive
+    assert commit_hook.review_commit(d, sha, CFG) is None  # honored: skip, no review
+    assert calls == [] and os.path.exists(claim)
+
+
+def test_dead_pid_stale_claim_is_broken(tmp_path, monkeypatch):
+    # The crash leftover really IS broken: mtime past CLAIM_STALE_S and the recorded pid
+    # no longer runs — the claim yields and the review proceeds.
+    calls = []
+    _isolate(tmp_path, monkeypatch, calls)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
+    pid = commit_hook.patch_id(d, sha)
+    claim = commit_hook._claim_path(common.repo_root(d), pid)
+    os.makedirs(os.path.dirname(claim), exist_ok=True)
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()  # reaped: this pid is dead
+    with open(claim, "w", encoding="utf-8") as f:
+        json.dump({"pid": proc.pid, "start_ts": "2026-08-29 10:00:00"}, f)
+    old = time.time() - commit_hook.CLAIM_STALE_S - 60
+    os.utime(claim, (old, old))
+    out = commit_hook.review_commit(d, sha, CFG)
+    assert out is not None and len(calls) == 1  # dead holder: claim broken, review ran
+    assert not os.path.exists(claim)            # and released afterwards
+
+
+def test_release_after_takeover_leaves_new_owners_claim(tmp_path, monkeypatch):
+    # Read-check-unlink: after a takeover (another process deemed our claim stale, broke
+    # it, and re-claimed), our release must NOT unlink the new owner's claim file — that
+    # would reopen the double-spend window the claim exists to close.
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
+    root, patch = "/repo", "p1"
+    fd = commit_hook._claim(root, patch)
+    assert fd is not None
+    path = commit_hook._claim_path(root, patch)
+    with open(path, "w", encoding="utf-8") as f:  # the takeover: a different pid owns it now
+        json.dump({"pid": os.getpid() + 1, "start_ts": "2026-08-29 10:00:00"}, f)
+    commit_hook._release_claim(fd, root, patch)
+    assert os.path.exists(path)  # the new owner's claim survives our release
+    assert json.loads(open(path, encoding="utf-8").read())["pid"] == os.getpid() + 1
+
+
+def test_claim_file_records_pid_and_start_ts(tmp_path, monkeypatch):
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
+    fd = commit_hook._claim("/repo", "p1")
+    assert fd is not None
+    data = json.loads(open(commit_hook._claim_path("/repo", "p1"), encoding="utf-8").read())
+    assert data["pid"] == os.getpid() and data["start_ts"]
+    commit_hook._release_claim(fd, "/repo", "p1")
+    assert not os.path.exists(commit_hook._claim_path("/repo", "p1"))
+
+
 def test_task_id_carries_pid_and_stays_distinct_under_frozen_clock(tmp_path, monkeypatch):
     # Two PROCESSES sharing one engine tree can hit the same millisecond; the counter alone
     # only guards within one process's view of the journal. task_id carries os.getpid() so
@@ -259,6 +323,7 @@ def test_drain_queue_passes_commit_source_through(tmp_path, monkeypatch):
     monkeypatch.setattr(stop_hook, "QUEUE", str(tmp_path / "queue"))
     monkeypatch.setattr(stop_hook, "TASKS", str(tmp_path / "tasks.jsonl"))
     monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "cr.jsonl"))
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
     monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
     os.makedirs(tmp_path / "queue")
     src = {"trigger": "commit", "commit": "abc", "patch_id": "p1",
@@ -286,6 +351,7 @@ def test_drained_commit_job_finalizes_as_commit_review(tmp_path, monkeypatch):
     monkeypatch.setattr(stop_hook, "QUEUE", str(tmp_path / "queue"))
     monkeypatch.setattr(stop_hook, "TASKS", str(tmp_path / "tasks.jsonl"))
     monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "cr.jsonl"))
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
     monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
     renders = []
     fake = types.ModuleType("findings_view")
@@ -306,6 +372,39 @@ def test_drained_commit_job_finalizes_as_commit_review(tmp_path, monkeypatch):
     root = common.repo_root(str(tmp_path))
     assert "p_drained" in commit_hook.reviewed_patch_ids(root)  # covered now
     assert renders == [1]  # page regenerated
+
+
+def test_drain_skips_patch_claimed_by_live_reviewer(tmp_path, monkeypatch):
+    # QA round 4 blocker: drain_queue ran a parked commit job with NO (repo_root, patch_id)
+    # claim, so it could review the same patch concurrently with the push sweep (double
+    # spend). The drain must reacquire the claim first — held ⇒ skip AND leave the job
+    # queued for a later drain, never lose it.
+    seen = []
+    monkeypatch.setattr(review_core, "review",
+                        lambda task, artifact, config, source=None:
+                        seen.append(task["task_id"]) or {"status": "audited", "n_flagged": 0})
+    monkeypatch.setattr(stop_hook, "QUEUE", str(tmp_path / "queue"))
+    monkeypatch.setattr(stop_hook, "TASKS", str(tmp_path / "tasks.jsonl"))
+    monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "cr.jsonl"))
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
+    monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
+    os.makedirs(tmp_path / "queue")
+    root = common.repo_root(str(tmp_path))
+    claim = commit_hook._claim_path(root, "p_held")
+    os.makedirs(os.path.dirname(claim), exist_ok=True)
+    with open(claim, "w", encoding="utf-8") as f:  # a live concurrent reviewer holds it
+        json.dump({"pid": os.getpid(), "start_ts": "2026-08-29 10:00:00"}, f)
+    job = {"task": {"task_id": "t_held", "cwd": str(tmp_path), "task_type": "logic"},
+           "artifact": "diff --git a/a.py b/a.py\n+x",
+           "source": {"trigger": "commit", "commit": "c" * 40, "patch_id": "p_held",
+                      "artifact_path": "artifacts/t_held.diff"}}
+    with open(tmp_path / "queue" / "j.json", "w", encoding="utf-8") as f:
+        json.dump(job, f)
+    stop_hook.drain_queue({"daily_cap_usd": 3.0, "repos": {}})
+    assert seen == []                                        # no concurrent review
+    assert os.path.isfile(tmp_path / "queue" / "j.json")     # still queued, not lost
+    assert not os.path.exists(tmp_path / "cr.jsonl")         # and no coverage row
+    assert os.path.exists(claim)                             # the holder's claim untouched
 
 
 def test_run_frontier_skips_pushed_commits(tmp_path, monkeypatch):

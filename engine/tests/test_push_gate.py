@@ -184,6 +184,27 @@ def test_main_fail_closed_on_internal_error(monkeypatch, capsys):
     assert "gate error (fail closed)" in capsys.readouterr().err
 
 
+# --- (f2) git failure enumerating the range fails CLOSED, never open ---------------------
+
+def test_rev_list_failure_fails_closed_with_no_attestation(tmp_path, monkeypatch, capsys):
+    # QA round 4 blocker: common.git swallows a rev-list death (rc 128, a timeout) into ""
+    # — an EMPTY range — and decide() would attest a push whose commits it never
+    # enumerated. The range call must be rc-aware; any failure takes the fail-closed path.
+    _isolate(tmp_path, monkeypatch)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n", "root")
+    _journal(d, sha)
+    monkeypatch.setattr(routing, "load_config", lambda: CFG)
+    monkeypatch.setattr(common, "git_rc", lambda cwd, *a, **k: (128, ""), raising=False)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_line(sha) + "\n"))
+    with pytest.raises(SystemExit) as ei:
+        push_gate.main()
+    assert ei.value.code == 1
+    err = capsys.readouterr().err
+    assert "gate error (fail closed)" in err
+    assert "could not enumerate outgoing commits" in err
+    assert not os.path.exists(push_gate.ATTESTATIONS)  # a blocked push never attests
+
+
 # --- (g) a sweep parked over cap blocks with the cap cause named -------------------------
 # (Reworked with success-only coverage: a parked journal row no longer marks the sha
 # covered, so the sweep RETRIES it — the block signal is the sweep's own outcome, not a

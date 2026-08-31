@@ -70,6 +70,21 @@ def git(cwd, *args, big=False):
         return ""
 
 
+def git_rc(cwd, *args, big=False):
+    """rc-aware sibling of git(): (returncode, stdout), same scoped env, same safe -c
+    flags, same timeouts. git()'s empty-string-on-failure is the OBSERVER's contract —
+    a caller that must fail closed (the push gate) or stay inconclusive (the gap
+    checker) needs the death visible, not swallowed. A timeout or spawn failure
+    returns rc 1 with empty output."""
+    try:
+        r = subprocess.run(["git", *_GIT_SAFE, *args], cwd=cwd,
+                           capture_output=True, encoding="utf-8", errors="replace",
+                           timeout=30 if big else 5, env=_GIT_ENV)
+        return r.returncode, (r.stdout or "")
+    except Exception:
+        return 1, ""
+
+
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's canonical empty tree
 
 

@@ -21,10 +21,15 @@ Z40 = "0" * 40
 def _range_shas(cwd, local_sha, remote_sha):
     # rev-list emits shas only — no diff content — so the --no-ext-diff guard that
     # content-producing calls need (see commit_hook._first_parent_diff) doesn't apply here.
+    # rc-aware (QA round 4): common.git swallows a rev-list death or timeout into "" — an
+    # EMPTY range — and the gate would attest a push whose commits it never enumerated.
+    # Any failure here raises, and main()'s handler turns that into the fail-closed exit.
     if remote_sha and set(remote_sha) != {"0"}:
-        out = common.git(cwd, "rev-list", f"{remote_sha}..{local_sha}")
+        rc, out = common.git_rc(cwd, "rev-list", f"{remote_sha}..{local_sha}")
     else:  # new ref: everything local that no remote-tracking ref already has
-        out = common.git(cwd, "rev-list", local_sha, "--not", "--remotes")
+        rc, out = common.git_rc(cwd, "rev-list", local_sha, "--not", "--remotes")
+    if rc != 0:
+        raise RuntimeError("could not enumerate outgoing commits")
     return [s for s in out.splitlines() if s.strip()]
 
 

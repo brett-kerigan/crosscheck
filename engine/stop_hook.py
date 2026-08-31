@@ -259,6 +259,7 @@ def drain_queue(config, max_jobs=2):
         return
     for fn in sorted(os.listdir(QUEUE))[:max_jobs]:
         path = os.path.join(QUEUE, fn)
+        claim_fd = claim_key = None
         try:
             with open(path, encoding="utf-8") as f:
                 job = json.load(f)
@@ -267,6 +268,17 @@ def drain_queue(config, max_jobs=2):
             # another queued job may belong to a different repo that still has room.
             if seats.todays_spend("live", routing.repo_name(cwd, config)) >= routing.cap_for(cwd, config):
                 continue
+            src = job.get("source") or {}
+            if src.get("patch_id"):
+                # Reacquire the (repo_root, patch_id) claim before reviewing (QA round 4):
+                # without it the drain runs concurrently with the push sweep or a trigger
+                # on the SAME patch — the exact double-spend the claim exists to prevent.
+                # Held ⇒ skip and LEAVE THE JOB QUEUED for a later drain, never lose it.
+                claim_key = (common.repo_root(cwd), src["patch_id"])
+                claim_fd = commit_hook._claim(*claim_key)
+                if claim_fd is None:
+                    claim_key = None  # held by a live reviewer: nothing of ours to release
+                    continue
             os.remove(path)  # claim before running; a crash loses one job, never double-runs it
             # source passes through so a parked commit review drains as a commit review;
             # per-turn jobs (and legacy queue records) have no source -> None -> unchanged.
@@ -282,6 +294,9 @@ def drain_queue(config, max_jobs=2):
                 commit_hook.finalize_commit_review(job["task"], outcome, job["source"])
         except Exception:
             pass
+        finally:
+            if claim_fd is not None and claim_key is not None:
+                commit_hook._release_claim(claim_fd, *claim_key)
 
 
 if __name__ == "__main__":
