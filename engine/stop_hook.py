@@ -259,7 +259,7 @@ def drain_queue(config, max_jobs=2):
         return
     for fn in sorted(os.listdir(QUEUE))[:max_jobs]:
         path = os.path.join(QUEUE, fn)
-        claim_fd = claim_key = None
+        claim_tok = claim_key = None
         try:
             with open(path, encoding="utf-8") as f:
                 job = json.load(f)
@@ -275,8 +275,8 @@ def drain_queue(config, max_jobs=2):
                 # on the SAME patch — the exact double-spend the claim exists to prevent.
                 # Held ⇒ skip and LEAVE THE JOB QUEUED for a later drain, never lose it.
                 claim_key = (common.repo_root(cwd), src["patch_id"])
-                claim_fd = commit_hook._claim(*claim_key)
-                if claim_fd is None:
+                claim_tok = commit_hook._claim(*claim_key)
+                if claim_tok is None:
                     claim_key = None  # held by a live reviewer: nothing of ours to release
                     continue
             os.remove(path)  # claim before running; a crash loses one job, never double-runs it
@@ -295,8 +295,8 @@ def drain_queue(config, max_jobs=2):
         except Exception:
             pass
         finally:
-            if claim_fd is not None and claim_key is not None:
-                commit_hook._release_claim(claim_fd, *claim_key)
+            if claim_tok is not None and claim_key is not None:
+                commit_hook._release_claim(claim_tok, *claim_key)
 
 
 if __name__ == "__main__":

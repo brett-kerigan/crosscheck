@@ -146,8 +146,12 @@ point of authority around the same pipeline:
   the same per-repo health latch and session warning. The gate also checks at push time: a
   pre-push line whose current remote head is not among that ref's attested heads means commits
   were pushed around the gate since the last gated pass, and `GATE-GAP` latches immediately
-  while the current push is still gated normally. Three honest limits: a ref with no attested
-  history is not checked at all (nothing was promised for it); a git failure during the check
+  while the current push is still gated normally. Pre-upgrade attestation rows (pushed heads,
+  no per-ref identity) still count during migration: their union is a weak baseline that can
+  under-detect and never clears a latch, and a one-time `GATE-MIGRATE` warning states the
+  per-ref coverage gap until each ref's next gated push. Three honest limits: a ref with no
+  attested history in any format is not checked at all (nothing was promised for it); a git
+  failure during the check — or a ref whose attested heads have all been pruned from git —
   makes it inconclusive — warned, latches left exactly as they were, never a verdict either
   way; and a bypassed commit absorbed under a later gated push of its descendant to the same
   ref is detected at that later push (the interloper check) but never blocked retroactively.

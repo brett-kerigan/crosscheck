@@ -479,6 +479,113 @@ def test_gap_check_ignores_refs_with_no_attestation_history(tmp_path, monkeypatc
     assert "GATE-GAP" not in [k for k, _l in events]
 
 
+def _legacy_row(root, sha, remote="origin"):
+    """A pre-ref_heads attestation row, as the pre-upgrade gate wrote them."""
+    with open(push_gate.ATTESTATIONS, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"repo_root": root, "remote": remote, "local_sha": sha,
+                            "local_shas": [sha], "n_commits": 1, "override_id": None,
+                            "ts": "2026-08-01 10:00:00"}, ensure_ascii=False) + "\n")
+
+
+def test_bypass_after_legacy_rows_before_ref_heads_latches(tmp_path, monkeypatch):
+    # QA round 5 blocker: legacy rows (no ref_heads) were silently discarded, so a
+    # bypass push in the migration window — after upgrade, before any ref-stamped row —
+    # was invisible. The union of legacy local_shas is a WEAK baseline: a remote head
+    # carrying commits reachable from none of them latches GATE-GAP.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _legacy_row(root, s1)
+    _git(d, "push", "-q", "origin", "main")
+    assert commit_hook.check_attestation_gap(d) is True  # head under the union: clean
+    assert "GATE-GAP" not in [k for k, _l in events]
+    s2 = _commit(d, "b.py", "y = 2\n", "sneak")
+    _git(d, "push", "-q", "--no-verify", "origin", "main")  # bypass, still no ref_heads row
+    assert commit_hook.check_attestation_gap(d) is False    # the weak union catches it
+    assert "GATE-GAP" in [k for k, _l in events]
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root in health["gate_gap"]
+
+
+def test_legacy_only_history_fires_one_time_migrate_warning(tmp_path, monkeypatch):
+    # First ref_heads-era evaluation of a legacy-only repo: one GATE-MIGRATE stream
+    # warning, recorded in health.json so it fires exactly once across evaluations.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _legacy_row(root, s1)
+    _git(d, "push", "-q", "origin", "main")
+    assert commit_hook.check_attestation_gap(d) is True
+    assert [k for k, _l in events].count("GATE-MIGRATE") == 1
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root in health["gate_migrate"]  # the recorded fact that makes it one-time
+    assert commit_hook.check_attestation_gap(d) is True
+    assert [k for k, _l in events].count("GATE-MIGRATE") == 1  # not re-fired
+
+
+def test_weak_legacy_baseline_never_clears_an_existing_latch(tmp_path, monkeypatch):
+    # The weak union can only under-detect: a clean verdict built on it must NEVER
+    # clear an existing GATE-GAP latch.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _legacy_row(root, s1)
+    _git(d, "push", "-q", "origin", "main")
+    with open(tmp_path / "health.json", "w", encoding="utf-8") as f:
+        json.dump({"gate_gap": {root: "2026-08-29 10:00:00"}}, f)  # a real past latch
+    assert commit_hook.check_attestation_gap(d) is True  # clean — on the weak union
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert health["gate_gap"] == {root: "2026-08-29 10:00:00"}  # latch survives
+
+
+def test_fully_pruned_baseline_is_inconclusive_and_preserves_latch(tmp_path, monkeypatch):
+    # QA round 5 blocker: when EVERY attested head for a ref is pruned/unknown to git,
+    # the ref was silently skipped and a "clean" pass would CLEAR a real latch. A
+    # vanished baseline is not a clean slate: the check is INCONCLUSIVE — a warning
+    # names the ref, the latch survives, nothing is cleared.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _journal(d, s1)
+    code, _ = push_gate.decide([f"refs/heads/main {s1} refs/heads/main {Z40}"], d, CFG,
+                               remote="origin")
+    assert code == 0
+    _git(d, "push", "-q", "origin", "main")
+    # Rewrite the attestation so main's ONLY attested head is unknown to git (pruned).
+    rows = [json.loads(ln) for ln in open(push_gate.ATTESTATIONS, encoding="utf-8")]
+    rows[-1]["ref_heads"] = {"refs/heads/main": "f" * 40}
+    rows[-1]["local_sha"], rows[-1]["local_shas"] = "f" * 40, ["f" * 40]
+    with open(push_gate.ATTESTATIONS, "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    with open(tmp_path / "health.json", "w", encoding="utf-8") as f:
+        json.dump({"gate_gap": {root: "2026-08-29 10:00:00"}}, f)  # an existing latch
+    assert commit_hook.check_attestation_gap(d) is None  # inconclusive, not clean
+    assert any(k == "GAP-CHECK" and "origin/main" in line for k, line in events)
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert health["gate_gap"] == {root: "2026-08-29 10:00:00"}  # latch survives
+
+
+def test_partially_pruned_baseline_still_checks_on_surviving_heads(tmp_path, monkeypatch):
+    # Dropping INDIVIDUAL pruned heads stays allowed while at least one verified head
+    # remains — the surviving baseline still decides, cleanly and conclusively.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _journal(d, s1)
+    code, _ = push_gate.decide([f"refs/heads/main {s1} refs/heads/main {Z40}"], d, CFG,
+                               remote="origin")
+    assert code == 0
+    _git(d, "push", "-q", "origin", "main")
+    with open(push_gate.ATTESTATIONS, "a", encoding="utf-8") as f:  # one pruned head too
+        f.write(json.dumps({"repo_root": root, "remote": "origin", "local_sha": "e" * 40,
+                            "local_shas": ["e" * 40],
+                            "ref_heads": {"refs/heads/main": "e" * 40}, "n_commits": 1,
+                            "override_id": None, "ts": "2026-08-29 09:00:00"}) + "\n")
+    assert commit_hook.check_attestation_gap(d) is True  # s1 survives and covers main
+    assert "GATE-GAP" not in [k for k, _l in events]
+
+
 # --- (j) a sweep that ran a review leaves a fresh findings page ---------------------------
 
 def test_sweep_that_reviews_rerenders_findings_view(tmp_path, monkeypatch):

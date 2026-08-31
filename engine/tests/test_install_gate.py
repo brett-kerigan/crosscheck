@@ -223,6 +223,21 @@ def test_session_warning_lists_gate_gaps(tmp_path, monkeypatch, capsys):
     assert "GATE-GAP" in out and "/repo/C" in out
 
 
+def test_session_warning_lists_gate_migrate(tmp_path, monkeypatch, capsys):
+    # Legacy-attestation migration window (QA round 5): while a repo's history is
+    # pre-ref_heads only, every session states the per-ref coverage gap.
+    import io
+    import session_hook
+    monkeypatch.setattr(session_hook, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(session_hook, "FINDINGS", str(tmp_path / "nofindings.jsonl"))
+    with open(tmp_path / "health.json", "w", encoding="utf-8") as f:
+        json.dump({"gate_migrate": {"/repo/M": "ts"}}, f)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    session_hook.main()
+    out = capsys.readouterr().out
+    assert "GATE-MIGRATE" in out and "/repo/M" in out
+
+
 def test_verify_gate_true_for_unregistered_repo(tmp_path, monkeypatch):
     _isolate(tmp_path, monkeypatch)
     d = _repo(tmp_path); _commit(d, "a.py", "x = 1\n", "root")

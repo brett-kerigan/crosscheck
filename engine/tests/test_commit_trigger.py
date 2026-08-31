@@ -456,6 +456,88 @@ def test_drain_skips_patch_claimed_by_live_reviewer(tmp_path, monkeypatch):
     assert os.path.exists(claim)                             # the holder's claim untouched
 
 
+def test_legacy_format_claim_with_live_pid_is_honored(tmp_path, monkeypatch):
+    # QA round 5 blocker: a pre-upgrade claim file ("<pid> <timestamp>", space-separated
+    # leading pid — not JSON) parsed as "no readable pid" and fell into the mtime-only
+    # stale rule, so a LIVE long-running reviewer's claim was broken and double-spent.
+    # The legacy format must be parsed before falling back to mtime-only.
+    calls = []
+    _isolate(tmp_path, monkeypatch, calls)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
+    pid = commit_hook.patch_id(d, sha)
+    claim = commit_hook._claim_path(common.repo_root(d), pid)
+    os.makedirs(os.path.dirname(claim), exist_ok=True)
+    with open(claim, "w", encoding="utf-8") as f:
+        f.write(f"{os.getpid()} 2026-08-29 10:00:00")  # pre-upgrade format, live holder
+    old = time.time() - commit_hook.CLAIM_STALE_S - 60
+    os.utime(claim, (old, old))                            # older than the window…
+    assert commit_hook.review_commit(d, sha, CFG) is None  # …but live: honored
+    assert calls == [] and os.path.exists(claim)
+
+
+def test_aba_losing_contender_backs_off_and_does_not_review(tmp_path, monkeypatch):
+    # QA round 5 blocker (ABA): contender B forms its stale verdict, then A completes
+    # the atomic quarantine takeover before B acts. B's rename must fail ENOENT — the
+    # claim is CONTESTED — and B must neither create a claim nor review. The old
+    # classify-then-unlink path swallowed the ENOENT and retried the create, so B
+    # reviewed anyway (double spend).
+    calls = []
+    _isolate(tmp_path, monkeypatch, calls)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
+    pid = commit_hook.patch_id(d, sha)
+    claim = commit_hook._claim_path(common.repo_root(d), pid)
+    os.makedirs(os.path.dirname(claim), exist_ok=True)
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()  # reaped: a genuinely dead holder
+    with open(claim, "w", encoding="utf-8") as f:
+        json.dump({"pid": proc.pid, "start_ts": "2026-08-29 10:00:00"}, f)
+    old = time.time() - commit_hook.CLAIM_STALE_S - 60
+    os.utime(claim, (old, old))
+    orig = commit_hook._claim_is_stale
+
+    def verdict_then_a_takes_over(path):
+        verdict = orig(path)                        # B's verdict on the OLD file: stale
+        os.rename(claim, claim + ".stale.999999")   # A's quarantine lands first
+        return verdict
+
+    monkeypatch.setattr(commit_hook, "_claim_is_stale", verdict_then_a_takes_over)
+    assert commit_hook.review_commit(d, sha, CFG) is None  # contested: B backs off
+    assert calls == []                                     # and does NOT review
+
+
+def test_release_verifies_pid_and_start_ts_pair(tmp_path, monkeypatch):
+    # Ownership token is the (pid, start_ts) PAIR: a same-pid claim with a different
+    # start_ts (a recycled pid, or a later claim minted by this same process) is NOT
+    # ours — release must leave it alone. pid-only verification unlinks it.
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
+    tok = commit_hook._claim("/repo", "p1")
+    assert tok is not None
+    path = commit_hook._claim_path("/repo", "p1")
+    with open(path, "w", encoding="utf-8") as f:  # same pid, different start_ts
+        json.dump({"pid": os.getpid(), "start_ts": "1999-01-01 00:00:00"}, f)
+    commit_hook._release_claim(tok, "/repo", "p1")
+    assert os.path.exists(path)  # not ours by the pair: survives our release
+
+
+def test_takeover_cleans_own_quarantine_file(tmp_path, monkeypatch):
+    # Opportunistic cleanup: after a successful takeover the winner unlinks its own
+    # .stale.<pid> quarantine file — the claims dir must not accrete corpses.
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
+    path = commit_hook._claim_path("/repo", "p1")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"pid": proc.pid, "start_ts": "2026-08-29 10:00:00"}, f)
+    old = time.time() - commit_hook.CLAIM_STALE_S - 60
+    os.utime(path, (old, old))
+    tok = commit_hook._claim("/repo", "p1")  # breaks the stale claim atomically
+    assert tok is not None
+    assert [f for f in os.listdir(tmp_path / "claims") if ".stale." in f] == []
+    commit_hook._release_claim(tok, "/repo", "p1")
+    assert not os.path.exists(path)
+
+
 def test_run_frontier_skips_pushed_commits(tmp_path, monkeypatch):
     calls = []
     _isolate(tmp_path, monkeypatch, calls)

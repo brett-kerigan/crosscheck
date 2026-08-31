@@ -60,6 +60,14 @@ def main():
         print(f"⚠ GATE-GAP: a push to {_repo} bypassed the gate — its remote head carries "
               f"commits no attested push recorded (--no-verify?). "
               f"See engine/push_attestations.jsonl.")
+    # gate_migrate: legacy-attestation migration window (per-repo, stamped by
+    # commit_hook._warn_gate_migrate) — attestation history predates per-ref heads,
+    # so bypass detection runs on a weak legacy baseline that can under-detect.
+    _m = _h.get("gate_migrate")
+    for _repo in sorted(_m if isinstance(_m, dict) else {}):
+        print(f"⚠ GATE-MIGRATE: {_repo} has pre-upgrade attestation rows only — bypass "
+              f"detection there runs on a weak legacy baseline (can under-detect) until "
+              f"each ref's next gated push restores per-ref coverage.")
     try:
         config = routing.load_config()
     except Exception:

@@ -83,20 +83,52 @@ def latch_gate_gap(root, refs, message):
     _stamp_health(gate_gap=latches)
 
 
+def _warn_gate_migrate(root):
+    """One-time GATE-MIGRATE warning (QA round 5): a repo whose attestation history is
+    entirely pre-ref_heads rows has no per-ref baseline — detection runs on the weak
+    legacy union until each ref's next gated push writes a ref-stamped row. The fact
+    is recorded per-repo in health.json (gate_migrate) so the stream warning fires
+    once; session_hook prints the coverage-gap line every session while the marker
+    stands, and check_attestation_gap clears the marker on the first fully
+    ref-stamped clean pass."""
+    try:
+        with open(HEALTH, encoding="utf-8") as f:
+            h = json.load(f)
+    except Exception:
+        h = {}
+    marks = h.get("gate_migrate") if isinstance(h.get("gate_migrate"), dict) else {}
+    if root in marks:
+        return
+    stream.emit("GATE-MIGRATE", f"⚠ {root} has only pre-upgrade attestation rows (no "
+                f"per-ref heads): bypass detection runs on a weak legacy baseline that "
+                f"can under-detect, per ref, until that ref's next gated push",
+                repo_root=root)
+    marks[root] = time.strftime("%Y-%m-%d %H:%M:%S")
+    _stamp_health(gate_migrate=marks)
+
+
 def check_attestation_gap(cwd):
     """Attestation-gap detection (spec §3), the GATE-TAMPER pattern's sibling — per
     (remote, ref): for a GATED repo, each remote-tracking ref's head must be made
     entirely of commits reachable from a head some attested gated push recorded FOR
     THAT REMOTE AND REF. Never a cross-ref union (QA round 4): a bypassed push to ref B
     whose commits happen to sit under ref A's attested history is still a bypass of B.
-    A ref with zero attestation history stays silent — nothing was promised for it
-    (fresh installs, pre-ref_heads legacy rows, never-gated refs). Every git call is
-    rc-aware: ANY git failure makes the whole check INCONCLUSIVE — warn, return None,
-    and neither clear an existing latch nor set a new one (a detector must not turn
-    its own failure into a verdict either way). A gap latches via latch_gate_gap; a
-    later clean pass clears the latch. Detection, never prevention — and a bypassed
-    commit absorbed under a later gated push of its descendant to the same ref is
-    caught at that later push by push_gate.decide's interloper check, not here.
+    A ref with zero attestation history in ANY format stays silent — nothing was
+    promised for it (fresh installs, never-gated refs). Pre-ref_heads legacy rows are
+    a real promise too (QA round 5): for a ref with zero ref-stamped rows, the union
+    of legacy pushed heads is a WEAK baseline — it can only under-detect (no ref
+    identity), so it may LATCH a gap but must never clear one; the migration window
+    is announced once per repo via GATE-MIGRATE (_warn_gate_migrate). A ref whose
+    attested heads are ALL pruned/unknown to git is INCONCLUSIVE (QA round 5): a
+    vanished baseline is not a clean slate — warn naming the ref, preserve latches,
+    never clear (dropping individual pruned heads stays allowed while at least one
+    verified head remains). Every git call is rc-aware: ANY git failure makes the
+    whole check INCONCLUSIVE — warn, return None, and neither clear an existing latch
+    nor set a new one (a detector must not turn its own failure into a verdict either
+    way). A gap latches via latch_gate_gap; a later clean pass on the full ref-stamped
+    baseline clears the latch. Detection, never prevention — and a bypassed commit
+    absorbed under a later gated push of its descendant to the same ref is caught at
+    that later push by push_gate.decide's interloper check, not here.
     Returns True (clean), False (gap found), None (inconclusive)."""
     import push_gate  # lazy: push_gate imports commit_hook at module load
     root = common.repo_root(cwd)
@@ -108,8 +140,11 @@ def check_attestation_gap(cwd):
     if not gated:
         return True  # not a gated repo: nothing was promised, nothing to detect
     attested = push_gate.attested_ref_heads(root)
-    if not attested:
-        return True  # nothing ref-stamped attested yet: no baseline, no promise
+    legacy = push_gate.legacy_attested_shas(root)
+    if not attested and not legacy:
+        return True  # nothing attested yet in any format: no baseline, no promise
+    if legacy and not attested:
+        _warn_gate_migrate(root)  # legacy-only history: the migration window, said once
 
     def _inconclusive(what):
         stream.emit("GAP-CHECK", f"⚠ gap check inconclusive — {what} failed in {root}; "
@@ -122,6 +157,8 @@ def check_attestation_gap(cwd):
         return _inconclusive("git for-each-ref")
     verified = {}  # sha -> known-to-git, cached across refs sharing attested heads
     gaps = []
+    pruned_refs = []  # refs whose ENTIRE baseline is pruned/unknown: inconclusive
+    weak_used = False  # any verdict built on the legacy union must never clear
     for line in out.splitlines():
         parts = line.split(None, 1)
         if len(parts) != 2 or not parts[1].startswith("refs/remotes/"):
@@ -130,11 +167,16 @@ def check_attestation_gap(cwd):
         remote_name, _, branch = short.partition("/")
         if not branch:
             continue
+        baseline = list(dict.fromkeys(
+            attested.get((remote_name, "refs/heads/" + branch), [])))
+        weak = False
+        if not baseline and legacy:
+            baseline, weak = sorted(legacy), True  # migration window: the weak union
         # Keep only attested shas git still knows: a pruned or rewritten attested sha
         # would make rev-list die. rev-parse's rc 1 with no output is its own "unknown
         # object" — a semantic no, dropped; any OTHER failure is infrastructure.
         known = []
-        for a in dict.fromkeys(attested.get((remote_name, "refs/heads/" + branch), [])):
+        for a in baseline:
             if a not in verified:
                 rc2, o2 = common.git_rc(cwd, "rev-parse", "--verify", "--quiet",
                                         a + "^{commit}")
@@ -147,7 +189,17 @@ def check_attestation_gap(cwd):
             if verified[a]:
                 known.append(a)
         if not known:
-            continue  # zero-attestation ref (or fully pruned baseline): silent
+            if baseline:
+                # EVERY attested head for this ref is pruned/unknown (QA round 5): a
+                # vanished baseline is not a clean slate — inconclusive for this ref.
+                pruned_refs.append(short)
+                stream.emit("GAP-CHECK", f"⚠ gap check inconclusive for {short} in "
+                            f"{root} — every attested head for that ref is pruned or "
+                            f"unknown to git; attestation-gap latches left unchanged",
+                            repo_root=root, ref=short)
+            continue  # zero-attestation ref: silent (nothing was promised for it)
+        if weak:
+            weak_used = True
         # non-empty => the head reaches commits reachable from NO attested head OF
         # THIS remote/ref — commits some push smuggled past the gate
         rc3, o3 = common.git_rc(cwd, "rev-list", "-n", "1", head, "--not", *known,
@@ -163,15 +215,28 @@ def check_attestation_gap(cwd):
                        f"bypassed the gate (--no-verify, or an ungated clone). "
                        f"Detected, not prevented.")
         return False
+    if pruned_refs:
+        return None  # a vanished baseline is not a clean slate: latches stay put
+    if weak_used:
+        # Clean — but on the weak legacy union, which can only under-detect: it must
+        # NEVER clear an existing latch (nor end the migration window).
+        return True
     try:
         with open(HEALTH, encoding="utf-8") as f:
             h = json.load(f)
     except Exception:
         h = {}
+    stamp = {}
     latches = h.get("gate_gap") if isinstance(h.get("gate_gap"), dict) else {}
     if root in latches:
         del latches[root]
-        _stamp_health(gate_gap=latches)
+        stamp["gate_gap"] = latches
+    marks = h.get("gate_migrate") if isinstance(h.get("gate_migrate"), dict) else {}
+    if root in marks and attested:
+        del marks[root]  # every checked ref is ref-stamped now: migration window over
+        stamp["gate_migrate"] = marks
+    if stamp:
+        _stamp_health(**stamp)
     return True
 
 
@@ -333,13 +398,33 @@ def _claim_path(repo_root, pid):
     return os.path.join(CLAIMS, key + ".claim")
 
 
-def _claim_holder_pid(path):
-    """The pid recorded in a claim file, or None (empty, torn, or legacy content)."""
+def _claim_holder(path):
+    """(pid, start_ts) recorded in a claim file — the ownership token. JSON
+    {pid, start_ts} is the current format; the pre-upgrade format was plain
+    "<pid> <timestamp>" (space-separated, leading pid) and still identifies its holder
+    (QA round 5: a live pre-upgrade claim keeps its guarantee — it must not fall
+    through to the mtime-only rule and be broken mid-review). (None, None) only for
+    genuinely unparseable content: empty or torn writes."""
     try:
         with open(path, encoding="utf-8") as f:
-            return int(json.loads(f.read())["pid"])
+            raw = f.read()
+    except OSError:
+        return None, None
+    try:
+        row = json.loads(raw)
+        return int(row["pid"]), row.get("start_ts")
     except Exception:
-        return None
+        pass
+    parts = raw.split(None, 1)
+    try:
+        return int(parts[0]), (parts[1].strip() or None) if len(parts) > 1 else None
+    except (IndexError, ValueError):
+        return None, None
+
+
+def _claim_holder_pid(path):
+    """The pid recorded in a claim file, or None (empty, torn, unparseable content)."""
+    return _claim_holder(path)[0]
 
 
 def _pid_alive(pid):
@@ -370,51 +455,78 @@ def _claim_is_stale(path):
     return holder is None or not _pid_alive(holder)
 
 
+def _unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 def _claim(repo_root, pid):
     """Exclusive in-flight claim on (repo_root, patch_id) — round-2 #9 closure. Two
     concurrent triggers (two sessions' Stop hooks, a trigger racing the push sweep, or
     the queue drain) must not both spend seats on one patch: O_CREAT|O_EXCL is the
-    atomic arbiter. Returns the claim fd, or None when a live concurrent reviewer holds
-    it (caller skips — the journal, not the claim, is coverage, so the frontier/gate
-    naturally re-checks). The file records {pid, start_ts}; _claim_is_stale breaks only
-    genuinely dead holders' claims."""
+    atomic arbiter. Returns an ownership token ({fd, pid, start_ts} — _release_claim
+    verifies the PAIR), or None when the claim is held or contested (caller skips —
+    the journal, not the claim, is coverage, so the frontier/gate naturally re-checks).
+
+    A stale claim (dead holder, per _claim_is_stale) is broken by ATOMIC QUARANTINE
+    (QA round 5, the ABA closure): os.rename the stale file to a pid-suffixed .stale.*
+    name, then O_CREAT|O_EXCL the new claim. Exactly one contender's rename of the
+    stale file can succeed; a loser whose verdict predates the winner's takeover gets
+    ENOENT and treats the claim as CONTESTED — no blind unlink path exists to destroy
+    the winner's fresh claim. The quarantined file is re-verified after the rename
+    (mtime and content travel with it): if it is NOT the corpse that was judged stale
+    — a fresh claim raced into place — it is renamed back and the takeover abandoned.
+    The winner unlinks its own .stale.* file once the takeover completes."""
     path = _claim_path(repo_root, pid)
     os.makedirs(CLAIMS, exist_ok=True)
-    for _ in range(2):  # second attempt only after breaking a stale claim
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        if not _claim_is_stale(path):
+            return None  # a live (or unprovably dead) reviewer holds it
+        quarantine = path + f".stale.{os.getpid()}"
+        try:
+            os.rename(path, quarantine)  # the atomic takeover arbiter
+        except OSError:
+            return None  # ENOENT: another contender took over first — contested
+        if not _claim_is_stale(quarantine):
+            try:  # we captured a LIVE claim (its owner re-claimed between our verdict
+                os.rename(quarantine, path)  # and our rename): restore it and back off
+            except OSError:
+                pass
+            return None
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            if _claim_is_stale(path):
-                try:
-                    os.unlink(path)  # dead holder: break it and take the claim
-                except OSError:
-                    pass  # raced with another breaker — the retry arbitrates
-                continue
+            _unlink_quiet(quarantine)  # the corpse was ours to clean; the new claim isn't
             return None
-        try:
-            os.write(fd, json.dumps({"pid": os.getpid(),
-                                     "start_ts": time.strftime("%Y-%m-%d %H:%M:%S")},
-                                    ensure_ascii=False).encode("utf-8"))
-        except OSError:
-            pass  # unreadable content degrades to the mtime-only stale rule
-        return fd
-    return None
-
-
-def _release_claim(fd, repo_root, pid):
-    """Read-check-unlink: unlink only while the file still records OUR pid. After a
-    takeover (another process deemed this claim stale, broke it, and re-claimed), a
-    blind unlink would silently destroy the new owner's exclusivity."""
+        _unlink_quiet(quarantine)  # takeover complete: clean our own quarantine file
+    token = {"fd": fd, "pid": os.getpid(),
+             "start_ts": time.strftime("%Y-%m-%d %H:%M:%S")}
     try:
-        os.close(fd)
+        os.write(fd, json.dumps({"pid": token["pid"], "start_ts": token["start_ts"]},
+                                ensure_ascii=False).encode("utf-8"))
     except OSError:
+        pass  # unreadable content degrades to the mtime-only stale rule
+    return token
+
+
+def _release_claim(token, repo_root, pid):
+    """Read-check-unlink on the ownership PAIR (pid, start_ts): unlink only while the
+    file still records BOTH of our token's values. After a takeover (another process
+    deemed this claim stale, quarantined it, and re-claimed), a blind unlink would
+    silently destroy the new owner's exclusivity — and pid alone is ABA-prone (QA
+    round 5): a recycled pid, or a later claim minted by this same process, passes a
+    pid-only check while being someone else's claim."""
+    try:
+        os.close(token["fd"])
+    except (KeyError, TypeError, OSError):
         pass
     path = _claim_path(repo_root, pid)
-    if _claim_holder_pid(path) == os.getpid():
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+    if _claim_holder(path) == (token.get("pid"), token.get("start_ts")):
+        _unlink_quiet(path)
 
 
 def _mark_commit_duplicates(task_id, repo_root):
@@ -482,8 +594,8 @@ def review_commit(cwd, sha, config, reviewed=None):
     pid = patch_id(cwd, sha)
     if pid in (reviewed if reviewed is not None else reviewed_patch_ids(root)):
         return None
-    claim_fd = _claim(root, pid)
-    if claim_fd is None:
+    claim = _claim(root, pid)
+    if claim is None:
         return None  # a concurrent reviewer holds this (repo_root, patch_id): skip, don't double-spend
     try:
         msg = _git(cwd, "log", "-1", "--format=%B", sha).strip()
@@ -507,7 +619,7 @@ def review_commit(cwd, sha, config, reviewed=None):
             outcome = review_core.review(task, artifact, config, source=source)
         return finalize_commit_review(task, outcome, source)
     finally:
-        _release_claim(claim_fd, root, pid)
+        _release_claim(claim, root, pid)
 
 
 def run_frontier(cwd, config, cap=50):

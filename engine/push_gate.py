@@ -38,7 +38,8 @@ def attested_ref_heads(root):
     the attestation journal — the per-(remote, ref) baseline both the gap checker
     (commit_hook.check_attestation_gap) and decide()'s interloper check compare against.
     Rows older than the ref_heads field carry no ref identity and cannot feed a per-ref
-    comparison — skipped; detection resumes as ref-stamped rows accrue."""
+    comparison — skipped here; their pushed heads still form the migration-window weak
+    baseline via legacy_attested_shas."""
     heads = {}
     if os.path.isfile(ATTESTATIONS):
         with open(ATTESTATIONS, encoding="utf-8") as f:
@@ -52,6 +53,29 @@ def attested_ref_heads(root):
                 for ref, sha in (row.get("ref_heads") or {}).items():
                     heads.setdefault((row.get("remote"), ref), []).append(sha)
     return heads
+
+
+def legacy_attested_shas(root):
+    """Union of pushed heads (local_shas/local_sha) from PRE-ref_heads attestation rows
+    for one repo — the migration-window WEAK baseline (QA round 5). Legacy rows carry
+    no ref identity, so the union can only UNDER-detect (a head reachable from any
+    legacy push's head passes, whatever ref it was pushed to); callers must never
+    clear a latch from a verdict built on it. Rows that carry ref_heads are excluded —
+    they feed attested_ref_heads instead."""
+    shas = set()
+    if os.path.isfile(ATTESTATIONS):
+        with open(ATTESTATIONS, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if row.get("repo_root") != root or row.get("ref_heads"):
+                    continue
+                shas.update(s for s in (row.get("local_shas") or []) if s)
+                if row.get("local_sha"):
+                    shas.add(row["local_sha"])
+    return shas
 
 
 # Human cause line per uncovered outcome. ANY outcome outside COVERED_OUTCOMES — this
