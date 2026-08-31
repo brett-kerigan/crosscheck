@@ -43,6 +43,40 @@ deterministic. Only the irreducibly judgmental part (is this code actually wrong
 and even that is checked by a second, independent model. A documented norm that an agent is supposed to
 remember is a norm that will eventually be forgotten; a rule routed by code is not.
 
+## Commit-boundary mode: authority at exactly one boundary
+
+The per-turn reviewer is an observer by design — advisory, never blocking, always exit 0 — and it
+keeps that identity unchanged. Commit-boundary mode is the opt-in structural extension that gives
+the same pipeline one point of authority, placed where work becomes shared: `git push`.
+
+- **One pipeline, two triggers.** The review core (`review_core.py`) is trigger-blind: it accepts
+  task metadata, an artifact, and a source-identity stamp, and never branches on who called it.
+  The per-turn Stop hook and the commit trigger (`commit_hook.py`) are thin adapters over it, so
+  the cross-family convergence rule is provably the same in both modes (equivalence-tested).
+- **Coverage is keyed by patch-id, not sha.** `git patch-id --stable` is computed over the plain
+  plumbing presentation of the change (`git diff-tree -p`, no rename/copy detection — the
+  presentation git's own patch-id machinery assumes). The unit of review is the change itself: a
+  clean rebase or cherry-pick keeps its review; a content-changing amend or squash is a new
+  shipping unit and is re-reviewed (a rewrite that leaves the diff byte-equal — a message-only
+  amend — keeps its review, because the shipping content is unchanged).
+- **The push gate is definitional, not behavioral.** `push_gate.py` (a pre-push hook installed by
+  `install_gate.py`) blocks while any open convergent finding exists for the repo, sweeps
+  unreviewed commits through the same review synchronously at push time, and **fails closed**: an
+  internal error blocks with `gate error (fail closed)` rather than passing silently — the
+  deliberate inversion of the observer's always-exit-0. There are no modes or switches to soften
+  it; only parameters.
+- **The only bypass is recorded and single-use.** `resolve.py override <repo_root> "<reason>"` —
+  reason mandatory, consumed exactly once, referenced by id in the push attestation. Structure
+  again: the escape hatch exists, but it cannot be used silently or repeatedly.
+- **The tamper claim is scoped honestly.** Locally the gate is **deterrence plus detection, not
+  prevention**: `git push --no-verify` bypasses the hook, and the shim lives in agent-writable
+  `.git/`. So the authority on which repos are gated is the engine-side, human-owned registry
+  (`gate_installs.json`), the shim's hash is verified on every pass, and tampering is surfaced
+  loudly (a `GATE-TAMPER` event and a degraded health line at every session start) rather than
+  claimed impossible. The enforcement ceiling — a harness deny rule on `git push --no-verify` and
+  a server-side pre-receive mirror — is documented as living outside this repo, per the claims
+  discipline below.
+
 ## What this buys, and what it does not
 
 It buys a **usable signal**: on the live run, the convergence rule turned a 76% raw alarm rate into a 5%

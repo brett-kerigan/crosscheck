@@ -19,5 +19,6 @@ engine/*.log
 engine/health.json
 engine/.monitor_state.json
 
-# regenerable
+# regenerable (findings.html embeds reviewed-project diffs; never commit)
 engine/embed_cache.json
+engine/findings.html

@@ -70,6 +70,21 @@ def git(cwd, *args, big=False):
         return ""
 
 
+def git_rc(cwd, *args, big=False):
+    """rc-aware sibling of git(): (returncode, stdout), same scoped env, same safe -c
+    flags, same timeouts. git()'s empty-string-on-failure is the OBSERVER's contract —
+    a caller that must fail closed (the push gate) or stay inconclusive (the gap
+    checker) needs the death visible, not swallowed. A timeout or spawn failure
+    returns rc 1 with empty output."""
+    try:
+        r = subprocess.run(["git", *_GIT_SAFE, *args], cwd=cwd,
+                           capture_output=True, encoding="utf-8", errors="replace",
+                           timeout=30 if big else 5, env=_GIT_ENV)
+        return r.returncode, (r.stdout or "")
+    except Exception:
+        return 1, ""
+
+
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's canonical empty tree
 
 
@@ -209,6 +224,23 @@ def scrub(text):
     t = SECRET_TOKEN.sub("[REDACTED-TOKEN]", text or "")
     t = SECRET_ASSIGN.sub(r"\1[REDACTED-SECRET]", t)
     return t
+
+
+def strip_ignored_sections(diff, ignore_exts):
+    """Drop whole per-file sections of a unified diff whose TARGET path has an ignored extension, so
+    e.g. .md hunks never reach the reviewers (config `ignore_exts`). No regex — keyed on the
+    'diff --git a/<path> b/<path>' section headers."""
+    if not diff or not ignore_exts:
+        return diff
+    out, keep = [], True
+    for line in diff.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            parts = line.rstrip("\n").split(" b/", 1)
+            path = parts[1] if len(parts) == 2 else ""
+            keep = os.path.splitext(path)[1].lower() not in ignore_exts
+        if keep:
+            out.append(line)
+    return "".join(out)
 
 
 def filter_diff(diff, extra_sensitive=frozenset()):
