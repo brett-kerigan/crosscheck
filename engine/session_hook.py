@@ -71,6 +71,37 @@ def main():
               f"rows (no per-ref heads) — bypass detection runs on a weak legacy "
               f"baseline (can under-detect), per ref, until each such ref's next "
               f"gated push restores per-ref coverage.")
+    # Deferred/unverified refs (QA round 8): a ref whose only recorded pushed heads
+    # were deferred (no baseline could be evaluated at push time) has UNVERIFIED
+    # history, and unverified history never self-certifies — the warning stands
+    # every session until a human enrolls a baseline, the recorded decision that
+    # ends the window. Journal-derived (push_attestations.jsonl), not a health
+    # latch, so it clears itself the moment an enrolled/conclusive row lands.
+    try:
+        import push_gate
+        _roots = set()
+        if os.path.isfile(push_gate.ATTESTATIONS):
+            with open(push_gate.ATTESTATIONS, encoding="utf-8") as _f:
+                for _line in _f:
+                    try:
+                        _r = json.loads(_line).get("repo_root")
+                    except Exception:
+                        continue
+                    if _r:
+                        _roots.add(_r)
+        for _root in sorted(_roots):
+            _drefs = push_gate.deferred_ref_heads(_root)
+            for _remote, _ref in sorted(_drefs, key=lambda k: (str(k[0]), str(k[1]))):
+                _short = (_ref[len("refs/heads/"):]
+                          if _ref.startswith("refs/heads/") else _ref)
+                print(f"⚠ GATE-UNVERIFIED: {_remote or '?'}/{_short} in {_root} has "
+                      f"unverified history — its pushed heads were recorded while no "
+                      f"baseline could be evaluated, and a deferred head certifies "
+                      f"nothing. Enroll a human-verified baseline: python "
+                      f"engine/install_gate.py --enroll-ref {_root} "
+                      f"{_remote or '<remote>'}/{_short}")
+    except Exception:
+        pass
     try:
         config = routing.load_config()
     except Exception:

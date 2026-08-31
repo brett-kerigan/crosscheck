@@ -241,6 +241,37 @@ def test_session_warning_lists_gate_migrate(tmp_path, monkeypatch, capsys):
     assert "ref(s) with only pre-upgrade attestation rows" in out
 
 
+def test_session_warning_names_enroll_command_for_deferred_refs(tmp_path, monkeypatch, capsys):
+    # QA round 8: a ref in deferred/unverified state warns EVERY session until a
+    # human enrolls a baseline — the line names the exact enroll command. The state
+    # is journal-derived (push_attestations.jsonl): an enrolled row for the ref ends
+    # the window and the warning stops on its own.
+    import io
+    import push_gate
+    import session_hook
+    monkeypatch.setattr(session_hook, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(session_hook, "FINDINGS", str(tmp_path / "nofindings.jsonl"))
+    monkeypatch.setattr(push_gate, "ATTESTATIONS", str(tmp_path / "att.jsonl"))
+    with open(tmp_path / "att.jsonl", "w", encoding="utf-8") as f:
+        f.write(json.dumps({"repo_root": "/repo/D", "remote": "origin",
+                            "ref_heads": {}, "local_shas": ["a" * 40],
+                            "deferred_ref_heads": {"refs/heads/main": "a" * 40},
+                            "n_commits": 1, "ts": "t"}) + "\n")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    session_hook.main()
+    out = capsys.readouterr().out
+    assert "GATE-UNVERIFIED" in out and "/repo/D" in out and "unverified" in out
+    assert "--enroll-ref /repo/D origin/main" in out  # the exact remedy, runnable as-is
+    with open(tmp_path / "att.jsonl", "a", encoding="utf-8") as f:  # enrollment lands
+        f.write(json.dumps({"repo_root": "/repo/D", "remote": "origin",
+                            "ref_heads": {"refs/heads/main": "b" * 40},
+                            "enrolled": True, "enrolled_by": "h", "ts": "t2"}) + "\n")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    session_hook.main()
+    out = capsys.readouterr().out
+    assert "GATE-UNVERIFIED" not in out and "--enroll-ref" not in out  # window closed
+
+
 def test_verify_gate_true_for_unregistered_repo(tmp_path, monkeypatch):
     _isolate(tmp_path, monkeypatch)
     d = _repo(tmp_path); _commit(d, "a.py", "x = 1\n", "root")

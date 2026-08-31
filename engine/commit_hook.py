@@ -157,7 +157,15 @@ def check_attestation_gap(cwd):
     identity), so it may LATCH a gap but must never clear one; the migration window
     is announced via GATE-MIGRATE whenever ANY ref evaluates on the weak union (QA
     round 6: mixed ref-stamped/legacy repos are still in the window), health-guarded
-    by _warn_gate_migrate to once per repo. A ref whose
+    by _warn_gate_migrate to once per repo. A ref in DEFERRED state (QA round 8:
+    its only recorded pushed heads sit in deferred_ref_heads — recorded while no
+    baseline could be evaluated) has UNVERIFIED history that certifies nothing: a
+    remote head within its deferred+legacy heads is INCONCLUSIVE — warned naming
+    the remedy (python engine/install_gate.py --enroll-ref <repo_root>
+    <remote>/<branch>), latches untouched, never a clean verdict — while a head
+    escaping them is a genuine bypass and latches GATE-GAP as usual; an
+    enrolled/conclusive ref_heads row ends the window and evaluation is conclusive
+    again. A ref whose
     attested heads are ALL pruned/unknown to git is INCONCLUSIVE (QA round 5): a
     vanished baseline is not a clean slate — warn naming the ref, preserve latches,
     never clear (dropping individual pruned heads stays allowed while at least one
@@ -180,7 +188,8 @@ def check_attestation_gap(cwd):
         return True  # not a gated repo: nothing was promised, nothing to detect
     attested = push_gate.attested_ref_heads(root)
     legacy = push_gate.legacy_attested_shas(root)
-    if not attested and not legacy:
+    deferred = push_gate.deferred_ref_heads(root)
+    if not attested and not legacy and not deferred:
         return True  # nothing attested yet in any format: no baseline, no promise
 
     def _inconclusive(what):
@@ -195,6 +204,7 @@ def check_attestation_gap(cwd):
     verified = {}  # sha -> known-to-git, cached across refs sharing attested heads
     gaps = []
     pruned_refs = []  # refs whose ENTIRE baseline is pruned/unknown: inconclusive
+    unverified_refs = []  # refs in deferred state (QA round 8): inconclusive, enroll
     weak_used = False  # any verdict built on the legacy union must never clear
     for line in out.splitlines():
         parts = line.split(None, 1)
@@ -207,13 +217,46 @@ def check_attestation_gap(cwd):
         baseline = list(dict.fromkeys(
             attested.get((remote_name, "refs/heads/" + branch), [])))
         weak = False
-        if not baseline and legacy:
-            # Migration window: THIS ref evaluates on the weak legacy union — announce
-            # it per-evaluation (health-guarded to once per repo), whatever other
-            # refs' histories look like (QA round 6: a mixed repo — one ref already
-            # ref-stamped, another still legacy-only — is still in the window).
-            baseline, weak = sorted(legacy), True
-            _warn_gate_migrate(root)
+        if not baseline:
+            dheads = list(dict.fromkeys(
+                deferred.get((remote_name, "refs/heads/" + branch), [])))
+            if dheads:
+                # DEFERRED/unverified state (QA round 8): the ref's only recorded
+                # pushed heads were deferred — recorded while no baseline could be
+                # evaluated — and certify nothing. A head within deferred+legacy
+                # heads is the unverified window itself: INCONCLUSIVE, warned with
+                # the remedy (explicit enrollment), latches untouched, never a
+                # clean verdict. A head escaping them is a genuine bypass:
+                # GATE-GAP as usual. Only an enrolled/conclusive ref_heads row
+                # ends the state.
+                known = _verify_known_shas(
+                    cwd, list(dict.fromkeys(dheads + sorted(legacy))), verified)
+                if known is None:
+                    return _inconclusive("git rev-parse")
+                escapes = _escapes_baseline(cwd, head, known) if known else None
+                if escapes is None and known:
+                    return _inconclusive("git rev-list")
+                if escapes:
+                    gaps.append(short)
+                else:
+                    unverified_refs.append(short)
+                    stream.emit(
+                        "GAP-CHECK",
+                        f"⚠ gap check inconclusive for {short} in {root} — ref "
+                        f"has unverified history (its recorded pushed heads were "
+                        f"deferred, never verified) — enroll a baseline: python "
+                        f"engine/install_gate.py --enroll-ref {root} {short}; "
+                        f"attestation-gap latches left unchanged",
+                        repo_root=root, ref=short)
+                continue
+            if legacy:
+                # Migration window: THIS ref evaluates on the weak legacy union —
+                # announce it per-evaluation (health-guarded to once per repo),
+                # whatever other refs' histories look like (QA round 6: a mixed
+                # repo — one ref already ref-stamped, another still legacy-only —
+                # is still in the window).
+                baseline, weak = sorted(legacy), True
+                _warn_gate_migrate(root)
         # Keep only attested shas git still knows: a pruned or rewritten attested sha
         # would make rev-list die (helpers shared with push_gate.decide's gate-time
         # interloper check; None from either = infrastructure = inconclusive).
@@ -246,8 +289,10 @@ def check_attestation_gap(cwd):
                        f"bypassed the gate (--no-verify, or an ungated clone). "
                        f"Detected, not prevented.")
         return False
-    if pruned_refs:
-        return None  # a vanished baseline is not a clean slate: latches stay put
+    if pruned_refs or unverified_refs:
+        # A vanished baseline is not a clean slate, and a deferred ref's unverified
+        # history is not a verdict: latches stay put either way.
+        return None
     if weak_used:
         # Clean — but on the weak legacy union, which can only under-detect: it must
         # NEVER clear an existing latch (nor end the migration window).

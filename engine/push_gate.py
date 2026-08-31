@@ -40,7 +40,9 @@ def attested_ref_heads(root):
     (commit_hook.check_attestation_gap) and decide()'s interloper check compare against.
     Rows older than the ref_heads field carry no ref identity and cannot feed a per-ref
     comparison — skipped here; their pushed heads still form the migration-window weak
-    baseline via legacy_attested_shas."""
+    baseline via legacy_attested_shas. Explicit --enroll-ref rows (install_gate, QA
+    round 8) carry ref_heads too and feed the same baselines: enrollment IS the
+    recorded human decision that establishes one."""
     heads = {}
     if os.path.isfile(ATTESTATIONS):
         with open(ATTESTATIONS, encoding="utf-8") as f:
@@ -62,7 +64,13 @@ def legacy_attested_shas(root):
     no ref identity, so the union can only UNDER-detect (a head reachable from any
     legacy push's head passes, whatever ref it was pushed to); callers must never
     clear a latch from a verdict built on it. Rows that carry ref_heads are excluded —
-    they feed attested_ref_heads instead."""
+    they feed attested_ref_heads instead. DEFERRED rows are excluded in every format
+    (QA round 8): a push recorded while its ref's history was unverifiable — rows
+    carrying deferred_ref_heads, and the pre-round-8 supplemental/all-deferred rows
+    marked deferred_refs — must never feed the union, because an unverified pushed
+    head certifies nothing, its own ancestry included (the round-8 blocker: a
+    deferred head reaching the union let the NEXT evaluation find the remote head
+    covered, go conclusive, and absorb a bypass forever)."""
     shas = set()
     if os.path.isfile(ATTESTATIONS):
         with open(ATTESTATIONS, encoding="utf-8") as f:
@@ -71,12 +79,40 @@ def legacy_attested_shas(root):
                     row = json.loads(line)
                 except Exception:
                     continue
-                if row.get("repo_root") != root or row.get("ref_heads"):
+                if (row.get("repo_root") != root or row.get("ref_heads")
+                        or row.get("deferred_ref_heads") or row.get("deferred_refs")):
                     continue
                 shas.update(s for s in (row.get("local_shas") or []) if s)
                 if row.get("local_sha"):
                     shas.add(row["local_sha"])
     return shas
+
+
+def deferred_ref_heads(root):
+    """{(remote, remote_ref): [deferred pushed heads, oldest first]} — refs still in
+    the DEFERRED/unverified window (QA round 8). A deferred head is the pushed head
+    of a gated push whose weak-baseline evaluation was inconclusive: recorded
+    ref-stamped so the evaluators can tell the ref's own later pushes (inconclusive
+    — enroll a baseline) from a genuine bypass (GATE-GAP), but certifying NOTHING —
+    it feeds neither attested_ref_heads' baselines nor the weak legacy union.
+    Journal order decides the window: any later row carrying ref_heads for the ref —
+    a conclusive gated push, or an explicit install_gate --enroll-ref row — ends it,
+    and older deferred entries are ignored from then on."""
+    heads = {}
+    if os.path.isfile(ATTESTATIONS):
+        with open(ATTESTATIONS, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if row.get("repo_root") != root:
+                    continue
+                for ref in (row.get("ref_heads") or {}):
+                    heads.pop((row.get("remote"), ref), None)
+                for ref, sha in (row.get("deferred_ref_heads") or {}).items():
+                    heads.setdefault((row.get("remote"), ref), []).append(sha)
+    return heads
 
 
 # Human cause line per uncovered outcome. ANY outcome outside COVERED_OUTCOMES — this
@@ -94,6 +130,7 @@ _UNCOVERED_CAUSE = {
 def decide(lines, cwd, config, remote=None):
     root = common.repo_root(cwd)
     attested = attested_ref_heads(root)
+    dstate = deferred_ref_heads(root)  # refs whose recorded heads certify nothing (rd 8)
     legacy = None  # the weak legacy union, computed lazily when some ref needs it
     vcache = {}  # rev-parse verdicts shared across this push's weak-baseline checks
     shas = []
@@ -126,16 +163,64 @@ def decide(lines, cwd, config, remote=None):
                     f"around the gate (--no-verify, or an ungated clone). Detected, not "
                     f"prevented; the current push is still gated normally.")
             elif not hist:
-                # No ref-stamped history for this ref, but legacy attestation rows
-                # exist: the migration window (QA round 6). The weak legacy union has
-                # no ref identity, so membership means nothing — check the remote head
-                # BY ANCESTRY (the gap checker's own primitive). Not covered => a
-                # bypass slipped in during the window: latch NOW, before this push
-                # writes the ref's first ref-stamped baseline and absorbs it forever.
-                # Weak evidence latches, never clears.
                 if legacy is None:
                     legacy = legacy_attested_shas(root)
-                if legacy:
+                dheads = list(dict.fromkeys(dstate.get((remote, rref), [])))
+                short = (rref[len("refs/heads/"):]
+                         if rref.startswith("refs/heads/") else rref)
+                if dheads:
+                    # DEFERRED state (QA round 8): the ref's only recorded pushed
+                    # heads were deferred — never verified against any baseline —
+                    # and certify NOTHING, this push's ancestry included. A remote
+                    # head within the deferred heads is the ref's own unverified
+                    # window: warn (explicit enrollment is the remedy), defer
+                    # again, no latch either way. A head escaping deferred+legacy
+                    # heads is a fresh bypass: GATE-GAP as usual — and the ref
+                    # STILL defers, because only an enrolled (or conclusive)
+                    # baseline may end the window; a bypass must not end it with a
+                    # baseline built on unverified ground. Any git failure stays
+                    # inconclusive: defer, never a verdict.
+                    dknown = commit_hook._verify_known_shas(cwd, dheads, vcache)
+                    esc_d = (commit_hook._escapes_baseline(cwd, remote_sha, dknown)
+                             if dknown else None)
+                    gap = False
+                    if esc_d:
+                        lknown = commit_hook._verify_known_shas(cwd, sorted(legacy),
+                                                                vcache)
+                        known = (dknown + [a for a in lknown if a not in dknown]
+                                 if lknown is not None else None)
+                        esc_all = (commit_hook._escapes_baseline(cwd, remote_sha,
+                                                                 known)
+                                   if known else None)
+                        gap = esc_all is True
+                    deferred.append(rref)
+                    if gap:
+                        commit_hook.latch_gate_gap(
+                            root, [rref],
+                            f"⚠ {remote}/{rref} in {root} sits at {remote_sha[:12]},"
+                            f" a head reachable from no attested or deferred pushed "
+                            f"head — commits were pushed around the gate "
+                            f"(--no-verify, or an ungated clone). Detected, not "
+                            f"prevented; the current push is still gated normally.")
+                    else:
+                        stream.emit(
+                            "GAP-CHECK",
+                            f"⚠ gap check inconclusive for {remote}/{rref} in "
+                            f"{root} — ref has unverified history (its recorded "
+                            f"pushed heads were deferred, never verified) — enroll "
+                            f"a baseline: python engine/install_gate.py "
+                            f"--enroll-ref {root} {remote}/{short}; this push "
+                            f"still gates normally and stays deferred",
+                            repo_root=root, ref=rref)
+                elif legacy:
+                    # No ref-stamped history for this ref, but legacy attestation
+                    # rows exist: the migration window (QA round 6). The weak
+                    # legacy union has no ref identity, so membership means nothing
+                    # — check the remote head BY ANCESTRY (the gap checker's own
+                    # primitive). Not covered => a bypass slipped in during the
+                    # window: latch NOW, before this push writes the ref's first
+                    # ref-stamped baseline and absorbs it forever. Weak evidence
+                    # latches, never clears.
                     commit_hook._warn_gate_migrate(root)  # weak-union evaluation: announce
                     known = commit_hook._verify_known_shas(cwd, sorted(legacy), vcache)
                     escapes = (commit_hook._escapes_baseline(cwd, remote_sha, known)
@@ -211,9 +296,14 @@ def decide(lines, cwd, config, remote=None):
     # head — the attestation-gap detector (commit_hook.check_attestation_gap) and
     # the interloper check above compare PER (remote, ref), so every ref of a
     # multi-branch push needs its own attested head. local_sha/local_shas stay for
-    # legacy readers. A DEFERRED ref (inconclusive weak evaluation, QA round 7) gets
-    # no ref_heads entry this push — its first per-ref baseline waits for a
-    # conclusive evaluation.
+    # legacy readers. A DEFERRED ref (unverified window, QA rounds 7–8) gets no
+    # ref_heads entry this push — its pushed head is recorded REF-STAMPED but
+    # segregated in deferred_ref_heads, which feeds neither attested_ref_heads'
+    # baselines nor the weak legacy union (legacy_attested_shas skips rows carrying
+    # it): an unverified push certifies nothing, its own ancestry included. The
+    # record exists so the evaluators can tell the ref's own later pushes
+    # (inconclusive — enroll a baseline) from a genuine bypass (GATE-GAP), and so
+    # `install_gate.py --enroll-ref` knows the window it is closing.
     stamped = {r: h for r, h in ref_heads.items() if r not in deferred}
     att = {"repo_root": root, "remote": remote,
            "local_sha": heads[-1] if heads else None,
@@ -222,24 +312,9 @@ def decide(lines, cwd, config, remote=None):
            "override_id": (override or {}).get("override_id"),
            "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
     if deferred:
-        att["deferred_refs"] = sorted(deferred)
-    rows_out = [att]
-    if deferred and stamped:
-        # Mixed push: the main row carries ref_heads, so legacy_attested_shas skips
-        # it — but a deferred ref's pushed head must still reach the WEAK legacy
-        # union (no ref identity is exactly what "deferred" means), or the next weak
-        # evaluation would see this very push's own gated commits as an escape and
-        # false-latch. A supplemental legacy-format row records those heads. (A push
-        # whose every ref deferred needs none: its main row's ref_heads is empty, so
-        # that row itself feeds the union.)
-        dheads = [ref_heads[r] for r in sorted(deferred)]
-        rows_out.append({"repo_root": root, "remote": remote,
-                         "local_sha": dheads[-1], "local_shas": dheads,
-                         "n_commits": 0, "override_id": None, "ts": att["ts"],
-                         "deferred_refs": sorted(deferred)})
+        att["deferred_ref_heads"] = {r: ref_heads[r] for r in sorted(set(deferred))}
     with open(ATTESTATIONS, "a", encoding="utf-8") as f:
-        for row in rows_out:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        f.write(json.dumps(att, ensure_ascii=False) + "\n")
     ov = f" (override {override['override_id']})" if override else ""
     return 0, (f"crosscheck gate: {len(shas)} commit(s) reviewed, no open findings — "
                f"push allowed{ov}")

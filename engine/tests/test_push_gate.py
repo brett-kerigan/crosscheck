@@ -569,12 +569,14 @@ def test_gate_time_weak_baseline_covered_head_stays_silent(tmp_path, monkeypatch
 
 
 def test_inconclusive_weak_check_defers_first_ref_stamped_baseline(tmp_path, monkeypatch):
-    # QA round 7: migration window, and the weak evaluation for the ref is
-    # INCONCLUSIVE (here: every legacy sha is pruned/unknown to this clone). The old
-    # behavior wrote the ref's FIRST ref_heads attestation anyway — establishing a
-    # baseline on unverified ground and absorbing any interloper forever. Now: warn,
-    # push still allowed (it gates normally on its own commits), NO ref_heads row for
-    # the ref, latches untouched — and the next conclusive clean push establishes it.
+    # QA round 7 (recording reworked in round 8): migration window, and the weak
+    # evaluation for the ref is INCONCLUSIVE (here: every legacy sha is
+    # pruned/unknown to this clone). The round-7 behavior: warn, push still allowed
+    # (it gates normally on its own commits), NO ref_heads row for the ref, latches
+    # untouched. Round 8 changes only the RECORDING: the deferred pushed head lands
+    # ref-stamped in deferred_ref_heads on the attestation row — never in the weak
+    # legacy union, because an unverified push must not certify its own ancestry
+    # (the round-8 blocker), and never as a supplemental legacy-format row.
     _isolate(tmp_path, monkeypatch)
     d, root, events = _gated_remote(tmp_path, monkeypatch)
     s1 = _commit(d, "a.py", "x = 1\n", "one")
@@ -591,28 +593,23 @@ def test_inconclusive_weak_check_defers_first_ref_stamped_baseline(tmp_path, mon
     health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
     assert root not in health.get("gate_gap", {})        # …either way
     assert push_gate.attested_ref_heads(root) == {}      # no ref_heads row for the ref
-    assert s2 in push_gate.legacy_attested_shas(root)    # head recorded ref-unstamped
-    _git(d, "push", "-q", "origin", "main")              # the allowed push lands
-    s3 = _commit(d, "c.py", "z = 3\n", "three")
-    _journal(d, s3)
-    events.clear()
-    code, _ = push_gate.decide([f"refs/heads/main {s3} refs/heads/main {s2}"], d, CFG,
-                               remote="origin")          # weak union now verifiable: s2
-    assert code == 0
-    assert not any("baseline not established" in line for _k, line in events)
-    assert push_gate.attested_ref_heads(root) == {
-        ("origin", "refs/heads/main"): [s3]}             # conclusive: established now
-    _git(d, "push", "-q", "origin", "main")
-    assert commit_hook.check_attestation_gap(d) is True  # and the gap check agrees
+    assert push_gate.deferred_ref_heads(root) == {
+        ("origin", "refs/heads/main"): [s2]}             # recorded ref-stamped, deferred
+    assert s2 not in push_gate.legacy_attested_shas(root)  # NEVER in the weak union
+    rows = [json.loads(ln) for ln in open(push_gate.ATTESTATIONS, encoding="utf-8")]
+    assert len(rows) == 2                                # legacy seed + ONE gate row:
+    assert rows[-1]["deferred_ref_heads"] == {"refs/heads/main": s2}
+    assert rows[-1]["ref_heads"] == {}                   # no supplemental row, no stamp
 
 
 def test_mixed_push_defers_only_the_inconclusive_ref(tmp_path, monkeypatch):
     # The deferral is per-ref: in a multi-ref push where one ref's weak evaluation is
-    # inconclusive, the other ref's ref-stamped attestation is unaffected, the
-    # deferred ref gets no ref_heads entry, and its pushed head still reaches the
-    # weak legacy union (the supplemental legacy-format row) — so the next evaluation
-    # of the deferred ref is conclusive, never a false escape of this push's own
-    # gated commits.
+    # inconclusive, the other ref's ref-stamped attestation is unaffected and the
+    # deferred ref gets no ref_heads entry — its pushed head lands in
+    # deferred_ref_heads instead (round 8: never the weak union, never a
+    # supplemental row). The next evaluation of the deferred ref is INCONCLUSIVE
+    # with the enroll remedy — not a false GATE-GAP escape of this push's own gated
+    # commits, and not a clean verdict either (unverified never self-certifies).
     _isolate(tmp_path, monkeypatch)
     d, root, events = _gated_remote(tmp_path, monkeypatch)
     s1 = _commit(d, "a.py", "x = 1\n", "one")
@@ -635,11 +632,159 @@ def test_mixed_push_defers_only_the_inconclusive_ref(tmp_path, monkeypatch):
     attested = push_gate.attested_ref_heads(root)
     assert attested[("origin", "refs/heads/main")] == [s1, s2]  # main: unaffected
     assert ("origin", "refs/heads/feature") not in attested     # feature: deferred
-    assert s2 in push_gate.legacy_attested_shas(root)  # via the supplemental row
+    assert push_gate.deferred_ref_heads(root) == {
+        ("origin", "refs/heads/feature"): [s2]}                 # ref-stamped record
+    assert s2 not in push_gate.legacy_attested_shas(root)       # excluded from union
     _git(d, "push", "-q", "origin", "main:main", "main:feature")
     events.clear()
-    assert commit_hook.check_attestation_gap(d) is True  # conclusive, no false escape
-    assert "GATE-GAP" not in [k for k, _l in events]
+    assert commit_hook.check_attestation_gap(d) is None  # unverified: inconclusive…
+    assert "GATE-GAP" not in [k for k, _l in events]     # …but never a false escape
+    assert any(k == "GAP-CHECK" and "origin/feature" in line and "--enroll-ref" in line
+               for k, line in events)                    # the remedy is named
+
+
+def test_deferred_head_never_certifies_bypassed_history(tmp_path, monkeypatch):
+    # QA round 8 blocker: legacy baseline unavailable → H2 pushed --no-verify → gated
+    # H3 deferred → next push. The old recording put H3's pushed head into the WEAK
+    # legacy union (a supplemental legacy-format row), so the next evaluation found
+    # the remote head (H3) covered, went conclusive, and stamped a first ref_heads
+    # baseline — the deferred push had certified its own unverified ancestry, and
+    # the bypassed H2 was absorbed forever with no warning left standing. Now a
+    # deferred head certifies NOTHING: the next push warns "unverified history —
+    # enroll a baseline", writes no baseline, and latches nothing for the ref's own
+    # pushed heads; the ref stays unverified until a human enrolls.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _legacy_row(root, "f" * 40)                     # legacy baseline unavailable here
+    _git(d, "push", "-q", "origin", "main")
+    s2 = _commit(d, "b.py", "y = 2\n", "sneak")     # H2: pushed around the gate
+    _git(d, "push", "-q", "--no-verify", "origin", "main")
+    s3 = _commit(d, "c.py", "z = 3\n", "three")     # H3: the gated push that defers
+    _journal(d, s3)
+    code, _ = push_gate.decide([f"refs/heads/main {s3} refs/heads/main {s2}"], d, CFG,
+                               remote="origin")
+    assert code == 0
+    assert push_gate.deferred_ref_heads(root) == {
+        ("origin", "refs/heads/main"): [s3]}         # H3 recorded deferred, ref-stamped
+    _git(d, "push", "-q", "origin", "main")          # H3 lands, absorbing H2
+    s4 = _commit(d, "d.py", "w = 4\n", "four")       # the NEXT push
+    _journal(d, s4)
+    events.clear()
+    code, msg = push_gate.decide([f"refs/heads/main {s4} refs/heads/main {s3}"], d, CFG,
+                                 remote="origin")
+    assert code == 0 and "push allowed" in msg       # its own commits gate normally
+    assert any(k == "GAP-CHECK" and "unverified history" in line
+               and "--enroll-ref" in line for k, line in events)  # warned, remedy named
+    assert "GATE-GAP" not in [k for k, _l in events]  # no false gap for its own pushes
+    assert push_gate.attested_ref_heads(root) == {}   # STILL no baseline: H3's ancestry
+    assert push_gate.legacy_attested_shas(root) == {"f" * 40}  # never treated as covered
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root not in health.get("gate_gap", {})     # latches untouched
+    _git(d, "push", "-q", "origin", "main")
+    events.clear()
+    assert commit_hook.check_attestation_gap(d) is None  # checker agrees: no verdict
+    assert any(k == "GAP-CHECK" and "unverified history" in line
+               and "--enroll-ref" in line for k, line in events)
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root not in health.get("gate_gap", {})
+
+
+def test_bypass_escaping_deferred_heads_still_latches_gate_gap(tmp_path, monkeypatch):
+    # A deferred ref is not a free-for-all: a remote head ESCAPING the deferred+legacy
+    # heads is a fresh bypass and latches GATE-GAP as usual — at the checker and at
+    # the next gated push alike — while the ref itself STAYS deferred (a bypass must
+    # not end the unverified window with a baseline built on unverified ground).
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _legacy_row(root, "f" * 40)
+    _git(d, "push", "-q", "origin", "main")
+    s2 = _commit(d, "b.py", "y = 2\n", "two")        # the gated push that defers
+    _journal(d, s2)
+    code, _ = push_gate.decide([f"refs/heads/main {s2} refs/heads/main {s1}"], d, CFG,
+                               remote="origin")
+    assert code == 0
+    _git(d, "push", "-q", "origin", "main")          # remote at the deferred head s2
+    s3 = _commit(d, "c.py", "z = 3\n", "sneak")      # bypass ON TOP of the deferred head
+    _git(d, "push", "-q", "--no-verify", "origin", "main")
+    events.clear()
+    assert commit_hook.check_attestation_gap(d) is False  # escapes deferred+legacy
+    assert "GATE-GAP" in [k for k, _l in events]
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root in health["gate_gap"]
+    s4 = _commit(d, "d.py", "w = 4\n", "four")       # gate-time sees it too
+    _journal(d, s4)
+    events.clear()
+    code, msg = push_gate.decide([f"refs/heads/main {s4} refs/heads/main {s3}"], d, CFG,
+                                 remote="origin")
+    assert code == 0 and "push allowed" in msg       # current push still gates normally
+    assert "GATE-GAP" in [k for k, _l in events]     # the escape latched at the gate
+    assert push_gate.attested_ref_heads(root) == {}  # and the ref STILL has no baseline
+
+
+def test_enroll_ref_ends_deferred_window_and_evaluation_is_conclusive(tmp_path, monkeypatch):
+    # QA round 8: explicit enrollment is the recorded human decision that ends a
+    # ref's unverified window. It writes a ref-stamped baseline row (enrolled: true,
+    # enrolled_by, ts) at the CURRENT remote-tracking head; deferred entries before
+    # it are ignored, the every-session warning stops, and every subsequent
+    # evaluation — checker and gate alike — is conclusive.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    monkeypatch.setenv("USER", "qa8-human")
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _legacy_row(root, "f" * 40)
+    _git(d, "push", "-q", "origin", "main")
+    s2 = _commit(d, "b.py", "y = 2\n", "two")
+    _journal(d, s2)
+    code, _ = push_gate.decide([f"refs/heads/main {s2} refs/heads/main {s1}"], d, CFG,
+                               remote="origin")
+    assert code == 0
+    _git(d, "push", "-q", "origin", "main")          # remote-tracking head: s2
+    events.clear()
+    assert commit_hook.check_attestation_gap(d) is None    # before: warns, no verdict
+    assert any("unverified history" in line for _k, line in events)
+    row = install_gate.enroll_ref(d, "origin/main")
+    assert row["enrolled"] is True and row["enrolled_by"] == "qa8-human" and row["ts"]
+    last = json.loads(open(push_gate.ATTESTATIONS,
+                           encoding="utf-8").read().splitlines()[-1])
+    assert last["ref_heads"] == {"refs/heads/main": s2}    # the CURRENT remote head
+    assert last["enrolled"] is True and last["enrolled_by"] == "qa8-human"
+    assert push_gate.deferred_ref_heads(root) == {}        # window closed
+    assert push_gate.attested_ref_heads(root) == {
+        ("origin", "refs/heads/main"): [s2]}               # baseline established
+    events.clear()
+    assert commit_hook.check_attestation_gap(d) is True    # conclusive now
+    assert not any("unverified history" in line for _k, line in events)
+    s3 = _commit(d, "c.py", "z = 3\n", "three")
+    _journal(d, s3)
+    events.clear()
+    code, msg = push_gate.decide([f"refs/heads/main {s3} refs/heads/main {s2}"], d, CFG,
+                                 remote="origin")          # the next gated push
+    assert code == 0 and "push allowed" in msg
+    assert events == []                                    # no warning, no deferral
+    assert push_gate.attested_ref_heads(root)[("origin", "refs/heads/main")] == [s2, s3]
+
+
+def test_enroll_ref_refuses_unresolvable_remote_ref(tmp_path, monkeypatch):
+    # Enrollment must record a real current head, never a guess: an unfetched or
+    # mistyped remote-tracking ref refuses, and so does a git failure (rc-aware —
+    # common.git's empty-on-death would otherwise enroll an empty head).
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    _commit(d, "a.py", "x = 1\n", "one")
+    with pytest.raises(SystemExit) as ei:
+        install_gate.enroll_ref(d, "origin/nope")    # no such remote-tracking ref
+    assert "cannot resolve" in str(ei.value)
+    assert not os.path.exists(push_gate.ATTESTATIONS)  # nothing enrolled
+    with pytest.raises(SystemExit):                  # malformed spec refuses too
+        install_gate.enroll_ref(d, "origin")
+    _git(d, "push", "-q", "origin", "main")          # resolvable now — but a git
+    monkeypatch.setattr(common, "git_rc", lambda cwd, *a, **k: (128, ""))
+    with pytest.raises(SystemExit) as ei2:           # failure is rc-aware: refuse
+        install_gate.enroll_ref(d, "origin/main")
+    assert "cannot resolve" in str(ei2.value)
+    assert not os.path.exists(push_gate.ATTESTATIONS)
 
 
 def test_mixed_ref_stamped_and_legacy_state_still_fires_migrate_warning(tmp_path, monkeypatch):

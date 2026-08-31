@@ -228,7 +228,9 @@ def test_contested_lock_skips_review_and_frees_on_release(tmp_path, monkeypatch)
     out = commit_hook.review_commit(d, sha, CFG)
     assert out is not None and len(calls) == 1             # freed: the review runs
     assert os.path.exists(commit_hook._claim_path(root, pid))  # the file remains, by design
-    assert commit_hook._claim(root, pid) is not None       # and stays acquirable through it
+    reclaim = commit_hook._claim(root, pid)                # and stays acquirable through it
+    assert reclaim is not None
+    commit_hook._release_claim(reclaim)                    # don't leak the locked fd
 
 
 def test_killed_holders_lock_is_acquirable_after_exit_not_while_held(tmp_path, monkeypatch):

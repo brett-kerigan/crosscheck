@@ -1,6 +1,7 @@
 """Crosscheck — pre-push gate installer (human-run).
 
 usage: install_gate.py <repo_root>
+       install_gate.py --enroll-ref <repo_root> <remote>/<branch>
 
 Writes a 3-line sh shim exec-ing push_gate.py to .git/hooks/pre-push and registers its
 sha256 in gate_installs.json — the engine-side, human-owned registry is the authority on
@@ -8,6 +9,12 @@ which repos are gated, never the agent-writable .git/. Refuses foreign hooks and
 repos. Completes with a loud warning naming the enforcement controls it does NOT provide:
 the shim is deterrence + detection locally; prevention is harness deny rules and a
 server-side pre-receive mirror. Spec: docs/superpowers/specs/2026-08-29-*.md §3.
+
+--enroll-ref (QA round 8): a ref in DEFERRED/unverified state — its recorded pushed
+heads were deferred because no baseline could be evaluated — never certifies its own
+history. Enrollment is the recorded HUMAN decision that does: it writes an explicit
+baseline attestation for the ref at its current remote-tracking head and ends the
+deferred window.
 """
 import hashlib
 import json
@@ -131,9 +138,49 @@ def install(repo_root, config=None):
     return hook
 
 
+def enroll_ref(repo_root, spec):
+    """Explicit human enrollment (QA round 8): record a baseline attestation row for
+    one remote ref at its CURRENT remote-tracking head. Deferred heads certify
+    nothing on their own; this row is the recorded human decision that ends the
+    ref's deferred/unverified window — deferred_ref_heads entries before it are
+    ignored from then on (push_gate.deferred_ref_heads), and every subsequent
+    evaluation runs conclusively on the enrolled baseline. rc-aware: refuses when
+    the remote-tracking ref cannot be resolved — an unfetched remote, a typo, or a
+    git failure must never enroll a guessed head."""
+    root = common.repo_root(repo_root)
+    remote, _, branch = spec.partition("/")
+    if branch.startswith("refs/heads/"):
+        branch = branch[len("refs/heads/"):]
+    if not remote or not branch:
+        sys.exit("usage: install_gate.py --enroll-ref <repo_root> <remote>/<branch>")
+    rc, out = common.git_rc(root, "rev-parse", "--verify", "--quiet",
+                            f"refs/remotes/{remote}/{branch}^{{commit}}")
+    head = out.strip().splitlines()[0].strip() if out.strip() else ""
+    if rc != 0 or not head:
+        sys.exit(f"refusing: cannot resolve refs/remotes/{remote}/{branch} in {root} "
+                 f"(git rev-parse rc={rc}) — fetch the remote (or check the ref name) "
+                 f"and re-run; enrollment records a real current head, never a guess")
+    import push_gate  # lazy: heavy import chain, needed only for the journal path
+    ref = "refs/heads/" + branch
+    row = {"repo_root": root, "remote": remote, "ref_heads": {ref: head},
+           "enrolled": True,
+           "enrolled_by": os.environ.get("USER") or os.environ.get("USERNAME") or "?",
+           "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+    with open(push_gate.ATTESTATIONS, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    print(f"baseline enrolled: {remote}/{branch} in {root} at {head[:12]} — recorded "
+          f"by {row['enrolled_by']}. The ref's deferred/unverified window is closed; "
+          f"bypass detection for it is conclusive from here.")
+    return row
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--enroll-ref":
+        enroll_ref(sys.argv[2], sys.argv[3])
+        return
     if len(sys.argv) != 2:
-        sys.exit("usage: install_gate.py <repo_root>")
+        sys.exit("usage: install_gate.py <repo_root>\n"
+                 "       install_gate.py --enroll-ref <repo_root> <remote>/<branch>")
     install(sys.argv[1])
 
 

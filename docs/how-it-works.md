@@ -131,7 +131,11 @@ point of authority around the same pipeline:
   job stays queued for a later drain. Operator recovery: there is nothing to do. The kernel
   releases a lock the moment its holding process exits — crashes included — and the files
   themselves are inert addresses that are never unlinked, so files accumulating in
-  `engine/state/claims/` are safe to leave in place.
+  `engine/state/claims/` are safe to leave in place. Upgrade note: quiesce running
+  sessions before upgrading an engine tree to the kernel-lock claims — a pre-upgrade
+  review's existence-file claim is invisible to `flock`, so a review started under the
+  old protocol and one started under the new could hold the same patch's claim
+  simultaneously until the old review finishes.
 - **The gated push (`push_gate.py`).** A pre-push hook installed by
   `python engine/install_gate.py <repo_root>`. At `git push` it sweeps any straggler commits
   through the same review synchronously, then blocks while any `open` convergent finding exists
@@ -157,7 +161,12 @@ point of authority around the same pipeline:
   while the current push is still gated normally. Pre-upgrade attestation rows (pushed heads,
   no per-ref identity) still count during migration: their union is a weak baseline that can
   under-detect and never clears a latch, and a one-time `GATE-MIGRATE` warning states the
-  per-ref coverage gap until each ref's next gated push. Three honest limits: a ref with no
+  per-ref coverage gap until each ref's next gated push. A ref whose weak evaluation could
+  not be completed is recorded **deferred**, and deferred refs never certify history — their
+  own pushed heads included; the recorded human decision that does is explicit enrollment
+  (`python engine/install_gate.py --enroll-ref <repo_root> <remote>/<branch>`), which attests
+  the ref's baseline at its current remote head and ends the unverified window (until then,
+  every evaluation and every session start warns, naming that command). Three honest limits: a ref with no
   attested history in any format is not checked at all (nothing was promised for it); a git
   failure during the check — or a ref whose attested heads have all been pruned from git —
   makes it inconclusive — warned, latches left exactly as they were, never a verdict either
