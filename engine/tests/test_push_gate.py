@@ -523,6 +523,76 @@ def test_legacy_only_history_fires_one_time_migrate_warning(tmp_path, monkeypatc
     assert [k for k, _l in events].count("GATE-MIGRATE") == 1  # not re-fired
 
 
+def test_gate_time_interloper_on_weak_legacy_baseline_latches(tmp_path, monkeypatch):
+    # QA round 6 blocker: during the migration window (legacy rows, no ref-stamped row
+    # for the ref yet) a --no-verify push moved the remote head; the NEXT gated push
+    # then wrote the FIRST ref-stamped baseline on top of it, absorbing the interloper
+    # forever — decide()'s membership check only ran where ref_heads history existed.
+    # decide() must check the pre-push remote head against the weak legacy union BY
+    # ANCESTRY and latch GATE-GAP before attesting; the current push still gates
+    # normally. The sequence: legacy row H1 → --no-verify push H2 → gated push H3.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")       # H1: the legacy-attested head
+    _legacy_row(root, s1)
+    _git(d, "push", "-q", "origin", "main")
+    s2 = _commit(d, "b.py", "y = 2\n", "sneak")     # H2: pushed around the gate
+    _git(d, "push", "-q", "--no-verify", "origin", "main")
+    s3 = _commit(d, "c.py", "z = 3\n", "three")     # H3: the next gated push
+    _journal(d, s3)
+    events.clear()
+    code, msg = push_gate.decide([f"refs/heads/main {s3} refs/heads/main {s2}"], d, CFG,
+                                 remote="origin")
+    assert code == 0 and "push allowed" in msg      # the current push gates normally
+    assert "GATE-GAP" in [k for k, _l in events]    # the interloper latched, not absorbed
+    assert "GATE-MIGRATE" in [k for k, _l in events]  # weak-union evaluation announced
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root in health["gate_gap"]
+
+
+def test_gate_time_weak_baseline_covered_head_stays_silent(tmp_path, monkeypatch):
+    # The counterpart: a remote head REACHABLE from the legacy union is exactly what
+    # the migration window promises — no latch (the weak union can only under-detect,
+    # never false-alarm on covered heads).
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _legacy_row(root, s1)
+    _git(d, "push", "-q", "origin", "main")         # remote head == the legacy head
+    s2 = _commit(d, "b.py", "y = 2\n", "two")
+    _journal(d, s2)
+    events.clear()
+    code, _ = push_gate.decide([f"refs/heads/main {s2} refs/heads/main {s1}"], d, CFG,
+                               remote="origin")
+    assert code == 0
+    assert "GATE-GAP" not in [k for k, _l in events]
+
+
+def test_mixed_ref_stamped_and_legacy_state_still_fires_migrate_warning(tmp_path, monkeypatch):
+    # QA round 6 should-fix: the migrate warning fired only when the repo had ZERO
+    # ref-stamped rows anywhere. Mixed state — main ref-stamped, another ref still
+    # evaluating on the weak legacy union — is the same migration window for that
+    # other ref and must be announced the same way: per evaluation, health-guarded to
+    # once per repo.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _legacy_row(root, s1)
+    _journal(d, s1)
+    code, _ = push_gate.decide([f"refs/heads/main {s1} refs/heads/main {Z40}"], d, CFG,
+                               remote="origin")     # main gains a ref-stamped baseline
+    assert code == 0
+    _git(d, "push", "-q", "origin", "main")
+    _git(d, "push", "-q", "--no-verify", "origin", "main:feature")  # legacy-only ref
+    events.clear()
+    assert commit_hook.check_attestation_gap(d) is True  # clean — feature on the union
+    assert [k for k, _l in events].count("GATE-MIGRATE") == 1
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root in health["gate_migrate"]           # established despite mixed state
+    assert commit_hook.check_attestation_gap(d) is True
+    assert [k for k, _l in events].count("GATE-MIGRATE") == 1  # health-guarded: once
+
+
 def test_weak_legacy_baseline_never_clears_an_existing_latch(tmp_path, monkeypatch):
     # The weak union can only under-detect: a clean verdict built on it must NEVER
     # clear an existing GATE-GAP latch.

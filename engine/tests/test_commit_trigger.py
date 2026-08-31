@@ -475,34 +475,111 @@ def test_legacy_format_claim_with_live_pid_is_honored(tmp_path, monkeypatch):
     assert calls == [] and os.path.exists(claim)
 
 
-def test_aba_losing_contender_backs_off_and_does_not_review(tmp_path, monkeypatch):
-    # QA round 5 blocker (ABA): contender B forms its stale verdict, then A completes
-    # the atomic quarantine takeover before B acts. B's rename must fail ENOENT — the
-    # claim is CONTESTED — and B must neither create a claim nor review. The old
-    # classify-then-unlink path swallowed the ENOENT and retried the create, so B
-    # reviewed anyway (double spend).
+def _stale_corpse(claim, pid, age=60):
+    """A verified-stale claim file: dead recorded pid, mtime past CLAIM_STALE_S."""
+    os.makedirs(os.path.dirname(claim), exist_ok=True)
+    with open(claim, "w", encoding="utf-8") as f:
+        json.dump({"pid": pid, "start_ts": "2026-08-29 10:00:00"}, f)
+    old = time.time() - commit_hook.CLAIM_STALE_S - age
+    os.utime(claim, (old, old))
+
+
+def test_outdated_stale_verdict_cannot_capture_a_completed_takeover(tmp_path, monkeypatch):
+    # QA round 6 blocker (replaces test_aba_losing_contender_backs_off_and_does_not_review,
+    # which pinned the rename/quarantine choreography): contender B judges the claim
+    # stale, then A completes a full takeover — verify-stale, unlink, O_EXCL create,
+    # under the adjudication mutex — before B acts. B's outdated verdict buys it
+    # nothing: acting means re-verifying under the mutex, where A's claim is fresh and
+    # live, so B backs off. A's claim survives byte-intact; nothing is renamed,
+    # quarantined, or restored on the way out.
     calls = []
     _isolate(tmp_path, monkeypatch, calls)
     d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
     pid = commit_hook.patch_id(d, sha)
-    claim = commit_hook._claim_path(common.repo_root(d), pid)
-    os.makedirs(os.path.dirname(claim), exist_ok=True)
+    root = common.repo_root(d)
+    claim = commit_hook._claim_path(root, pid)
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()  # reaped: a genuinely dead holder
-    with open(claim, "w", encoding="utf-8") as f:
-        json.dump({"pid": proc.pid, "start_ts": "2026-08-29 10:00:00"}, f)
-    old = time.time() - commit_hook.CLAIM_STALE_S - 60
-    os.utime(claim, (old, old))
-    orig = commit_hook._claim_is_stale
+    _stale_corpse(claim, proc.pid)
+    assert commit_hook._claim_is_stale(claim)      # B's verdict — outdated in a moment
+    tok_a = commit_hook._claim(root, pid)          # A's takeover completes first
+    assert tok_a is not None
+    assert not os.path.exists(commit_hook._mutex_path(root, pid))  # mutex: transition-scoped
+    assert commit_hook.review_commit(d, sha, CFG) is None  # B re-verifies and backs off
+    assert calls == []                                     # no review, no double spend
+    holder = json.loads(open(claim, encoding="utf-8").read())
+    assert holder == {"pid": tok_a["pid"], "start_ts": tok_a["start_ts"]}  # A's, intact
+    assert [f for f in os.listdir(os.path.dirname(claim))
+            if ".stale." in f or f.endswith(".adjud")] == []
+    commit_hook._release_claim(tok_a, root, pid)
+    assert not os.path.exists(claim)
 
-    def verdict_then_a_takes_over(path):
-        verdict = orig(path)                        # B's verdict on the OLD file: stale
-        os.rename(claim, claim + ".stale.999999")   # A's quarantine lands first
-        return verdict
 
-    monkeypatch.setattr(commit_hook, "_claim_is_stale", verdict_then_a_takes_over)
-    assert commit_hook.review_commit(d, sha, CFG) is None  # contested: B backs off
-    assert calls == []                                     # and does NOT review
+def test_claim_contested_while_adjudication_in_flight(tmp_path, monkeypatch):
+    # QA round 6: EVERY claim transition serializes on the per-(repo_root, patch_id)
+    # adjudication mutex. While another contender's adjudication is in flight (a live
+    # mutex file), a would-be taker must back off — even from a claim it judged stale.
+    # No review runs; the corpse and the mutex are the in-flight adjudicator's to
+    # settle, not ours to race.
+    calls = []
+    _isolate(tmp_path, monkeypatch, calls)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
+    pid = commit_hook.patch_id(d, sha)
+    root = common.repo_root(d)
+    claim = commit_hook._claim_path(root, pid)
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    _stale_corpse(claim, proc.pid)                 # a verified-stale corpse…
+    mutex = commit_hook._mutex_path(root, pid)
+    with open(mutex, "w", encoding="utf-8") as f:  # …under live adjudication elsewhere
+        json.dump({"pid": os.getpid(), "start_ts": "2026-08-30 10:00:00"}, f)
+    assert commit_hook.review_commit(d, sha, CFG) is None  # contested: skip
+    assert calls == []
+    assert os.path.exists(claim) and os.path.exists(mutex)  # nothing of theirs touched
+
+
+def test_fresh_create_contested_while_adjudication_in_flight(tmp_path, monkeypatch):
+    # The canonical claim is ABSENT but an adjudication is in flight: contender C must
+    # not O_EXCL a claim into the window someone else is deciding in — the fresh-create
+    # transition serializes on the mutex like every other one. Contested: no claim, no
+    # review (a queued job would stay queued).
+    calls = []
+    _isolate(tmp_path, monkeypatch, calls)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
+    pid = commit_hook.patch_id(d, sha)
+    root = common.repo_root(d)
+    claim = commit_hook._claim_path(root, pid)
+    os.makedirs(os.path.dirname(claim), exist_ok=True)
+    mutex = commit_hook._mutex_path(root, pid)
+    with open(mutex, "w", encoding="utf-8") as f:  # a live adjudicator holds the mutex
+        json.dump({"pid": os.getpid(), "start_ts": "2026-08-30 10:00:00"}, f)
+    assert commit_hook.review_commit(d, sha, CFG) is None  # contested: skip
+    assert calls == []
+    assert not os.path.exists(claim)               # C created nothing
+    assert os.path.exists(mutex)                   # the adjudicator's mutex untouched
+
+
+def test_dead_pid_adjudication_mutex_is_broken(tmp_path, monkeypatch):
+    # A crashed adjudicator's mutex (recorded pid provably dead) must not wedge the
+    # patch: the next contender breaks it — pid-death is the ONLY break rule
+    # (adjudication is fast; no mtime-only break) — adjudicates normally, and the
+    # transition cleans up after itself.
+    calls = []
+    _isolate(tmp_path, monkeypatch, calls)
+    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
+    pid = commit_hook.patch_id(d, sha)
+    root = common.repo_root(d)
+    claim = commit_hook._claim_path(root, pid)
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    _stale_corpse(claim, proc.pid)                 # a stale corpse to take over
+    mutex = commit_hook._mutex_path(root, pid)
+    with open(mutex, "w", encoding="utf-8") as f:  # left by a CRASHED adjudicator
+        json.dump({"pid": proc.pid, "start_ts": "2026-08-30 10:00:00"}, f)
+    out = commit_hook.review_commit(d, sha, CFG)
+    assert out is not None and len(calls) == 1     # mutex broken, takeover ran, review ran
+    assert not os.path.exists(claim)               # released afterwards
+    assert not os.path.exists(mutex)               # and no mutex corpse left behind
 
 
 def test_release_verifies_pid_and_start_ts_pair(tmp_path, monkeypatch):
@@ -519,23 +596,22 @@ def test_release_verifies_pid_and_start_ts_pair(tmp_path, monkeypatch):
     assert os.path.exists(path)  # not ours by the pair: survives our release
 
 
-def test_takeover_cleans_own_quarantine_file(tmp_path, monkeypatch):
-    # Opportunistic cleanup: after a successful takeover the winner unlinks its own
-    # .stale.<pid> quarantine file — the claims dir must not accrete corpses.
+def test_takeover_leaves_only_the_claim_file(tmp_path, monkeypatch):
+    # (Was test_takeover_cleans_own_quarantine_file, which pinned the .stale.* name.
+    # The rename choreography is gone — QA round 6 — so the mutex equivalent holds:
+    # after a stale takeover the claims dir holds ONLY the winner's claim file; the
+    # short-lived .adjud mutex never outlives the transition, and release leaves the
+    # dir empty.)
     monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
     path = commit_hook._claim_path("/repo", "p1")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump({"pid": proc.pid, "start_ts": "2026-08-29 10:00:00"}, f)
-    old = time.time() - commit_hook.CLAIM_STALE_S - 60
-    os.utime(path, (old, old))
-    tok = commit_hook._claim("/repo", "p1")  # breaks the stale claim atomically
+    _stale_corpse(path, proc.pid)
+    tok = commit_hook._claim("/repo", "p1")  # breaks the stale claim under the mutex
     assert tok is not None
-    assert [f for f in os.listdir(tmp_path / "claims") if ".stale." in f] == []
+    assert os.listdir(tmp_path / "claims") == [os.path.basename(path)]
     commit_hook._release_claim(tok, "/repo", "p1")
-    assert not os.path.exists(path)
+    assert os.listdir(tmp_path / "claims") == []
 
 
 def test_run_frontier_skips_pushed_commits(tmp_path, monkeypatch):

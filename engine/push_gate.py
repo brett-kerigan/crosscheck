@@ -93,6 +93,8 @@ _UNCOVERED_CAUSE = {
 def decide(lines, cwd, config, remote=None):
     root = common.repo_root(cwd)
     attested = attested_ref_heads(root)
+    legacy = None  # the weak legacy union, computed lazily when some ref needs it
+    vcache = {}  # rev-parse verdicts shared across this push's weak-baseline checks
     shas = []
     heads = []  # each non-deletion line's pushed head, push order — attested below
     ref_heads = {}  # remote_ref -> pushed head: the gap checker's per-ref baseline
@@ -113,13 +115,37 @@ def decide(lines, cwd, config, remote=None):
         # would hide them from the post-hoc ancestry check forever). Detection only:
         # the CURRENT push is still gated normally below.
         hist = attested.get((remote, rref), [])
-        if hist and set(remote_sha) != {"0"} and remote_sha not in hist:
-            commit_hook.latch_gate_gap(
-                root, [rref],
-                f"⚠ {remote}/{rref} in {root} sits at {remote_sha[:12]}, a head no "
-                f"attested gated push to that ref recorded — commits were pushed around "
-                f"the gate (--no-verify, or an ungated clone). Detected, not prevented; "
-                f"the current push is still gated normally.")
+        if set(remote_sha) != {"0"}:
+            if hist and remote_sha not in hist:
+                commit_hook.latch_gate_gap(
+                    root, [rref],
+                    f"⚠ {remote}/{rref} in {root} sits at {remote_sha[:12]}, a head no "
+                    f"attested gated push to that ref recorded — commits were pushed "
+                    f"around the gate (--no-verify, or an ungated clone). Detected, not "
+                    f"prevented; the current push is still gated normally.")
+            elif not hist:
+                # No ref-stamped history for this ref, but legacy attestation rows
+                # exist: the migration window (QA round 6). The weak legacy union has
+                # no ref identity, so membership means nothing — check the remote head
+                # BY ANCESTRY (the gap checker's own primitive). Not covered => a
+                # bypass slipped in during the window: latch NOW, before this push
+                # writes the ref's first ref-stamped baseline and absorbs it forever.
+                # Weak evidence latches, never clears; and a helper returning None
+                # (git infrastructure failure) is no verdict — skip silently, since a
+                # git this broken makes _range_shas below fail the push closed anyway.
+                if legacy is None:
+                    legacy = legacy_attested_shas(root)
+                if legacy:
+                    commit_hook._warn_gate_migrate(root)  # weak-union evaluation: announce
+                    known = commit_hook._verify_known_shas(cwd, sorted(legacy), vcache)
+                    if known and commit_hook._escapes_baseline(cwd, remote_sha, known):
+                        commit_hook.latch_gate_gap(
+                            root, [rref],
+                            f"⚠ {remote}/{rref} in {root} sits at {remote_sha[:12]}, a "
+                            f"head reachable from no attested pre-upgrade push — commits "
+                            f"were pushed around the gate during the migration window "
+                            f"(--no-verify, or an ungated clone). Detected, not "
+                            f"prevented; the current push is still gated normally.")
         shas += _range_shas(cwd, local_sha, remote_sha)
     reviewed = commit_hook.reviewed_patch_ids(root)
     swept = {}
