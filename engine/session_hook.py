@@ -61,13 +61,16 @@ def main():
               f"commits no attested push recorded (--no-verify?). "
               f"See engine/push_attestations.jsonl.")
     # gate_migrate: legacy-attestation migration window (per-repo, stamped by
-    # commit_hook._warn_gate_migrate) — attestation history predates per-ref heads,
-    # so bypass detection runs on a weak legacy baseline that can under-detect.
+    # commit_hook._warn_gate_migrate) — some ref(s) have only pre-upgrade attestation
+    # rows (no per-ref heads), so bypass detection runs there on a weak legacy
+    # baseline that can under-detect. Mixed repos (round 6) are still in the window,
+    # so the wording matches the stream warning: "ref(s) with only …", never "repo".
     _m = _h.get("gate_migrate")
     for _repo in sorted(_m if isinstance(_m, dict) else {}):
-        print(f"⚠ GATE-MIGRATE: {_repo} has pre-upgrade attestation rows only — bypass "
-              f"detection there runs on a weak legacy baseline (can under-detect) until "
-              f"each ref's next gated push restores per-ref coverage.")
+        print(f"⚠ GATE-MIGRATE: {_repo} has ref(s) with only pre-upgrade attestation "
+              f"rows (no per-ref heads) — bypass detection runs on a weak legacy "
+              f"baseline (can under-detect), per ref, until each such ref's next "
+              f"gated push restores per-ref coverage.")
     try:
         config = routing.load_config()
     except Exception:

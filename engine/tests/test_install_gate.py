@@ -236,6 +236,9 @@ def test_session_warning_lists_gate_migrate(tmp_path, monkeypatch, capsys):
     session_hook.main()
     out = capsys.readouterr().out
     assert "GATE-MIGRATE" in out and "/repo/M" in out
+    # Mixed-state wording (QA round 7 should-fix): the session line uses the stream
+    # warning's per-ref phrasing — some ref(s) are legacy-only, never the whole repo.
+    assert "ref(s) with only pre-upgrade attestation rows" in out
 
 
 def test_verify_gate_true_for_unregistered_repo(tmp_path, monkeypatch):

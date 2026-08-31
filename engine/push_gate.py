@@ -13,6 +13,7 @@ import commit_hook  # noqa: E402
 import common  # noqa: E402
 import resolve  # noqa: E402
 import routing  # noqa: E402
+import stream  # noqa: E402
 
 ATTESTATIONS = os.path.join(BASE_DIR, "push_attestations.jsonl")
 Z40 = "0" * 40
@@ -98,6 +99,7 @@ def decide(lines, cwd, config, remote=None):
     shas = []
     heads = []  # each non-deletion line's pushed head, push order — attested below
     ref_heads = {}  # remote_ref -> pushed head: the gap checker's per-ref baseline
+    deferred = []  # refs whose weak evaluation was INCONCLUSIVE this push (QA round 7)
     for ln in lines:
         parts = ln.split()
         if len(parts) != 4:
@@ -130,15 +132,15 @@ def decide(lines, cwd, config, remote=None):
                 # BY ANCESTRY (the gap checker's own primitive). Not covered => a
                 # bypass slipped in during the window: latch NOW, before this push
                 # writes the ref's first ref-stamped baseline and absorbs it forever.
-                # Weak evidence latches, never clears; and a helper returning None
-                # (git infrastructure failure) is no verdict — skip silently, since a
-                # git this broken makes _range_shas below fail the push closed anyway.
+                # Weak evidence latches, never clears.
                 if legacy is None:
                     legacy = legacy_attested_shas(root)
                 if legacy:
                     commit_hook._warn_gate_migrate(root)  # weak-union evaluation: announce
                     known = commit_hook._verify_known_shas(cwd, sorted(legacy), vcache)
-                    if known and commit_hook._escapes_baseline(cwd, remote_sha, known):
+                    escapes = (commit_hook._escapes_baseline(cwd, remote_sha, known)
+                               if known else None)
+                    if escapes:
                         commit_hook.latch_gate_gap(
                             root, [rref],
                             f"⚠ {remote}/{rref} in {root} sits at {remote_sha[:12]}, a "
@@ -146,6 +148,24 @@ def decide(lines, cwd, config, remote=None):
                             f"were pushed around the gate during the migration window "
                             f"(--no-verify, or an ungated clone). Detected, not "
                             f"prevented; the current push is still gated normally.")
+                    elif escapes is None:
+                        # INCONCLUSIVE (QA round 7): every legacy sha is pruned or
+                        # unknown to this clone (known == []), or a git helper failed
+                        # (None from either). A checker's own failure is no verdict —
+                        # but the old behavior still wrote this ref's FIRST ref-stamped
+                        # baseline, absorbing an unverifiable window forever. Warn and
+                        # DEFER the ref's ref_heads attestation to the next conclusive
+                        # evaluation instead; the push itself still gates normally on
+                        # its own commits below, other refs' rows are unaffected, and
+                        # no latch moves either way.
+                        deferred.append(rref)
+                        stream.emit(
+                            "GAP-CHECK",
+                            f"⚠ gap check inconclusive — baseline not established for "
+                            f"{remote}/{rref} in {root} (the weak legacy baseline could "
+                            f"not be evaluated); this push still gates normally, and the "
+                            f"ref's first per-ref attestation waits for the next "
+                            f"conclusive evaluation", repo_root=root, ref=rref)
         shas += _range_shas(cwd, local_sha, remote_sha)
     reviewed = commit_hook.reviewed_patch_ids(root)
     swept = {}
@@ -187,19 +207,39 @@ def decide(lines, cwd, config, remote=None):
                 "  python engine/resolve.py <finding_id> [wontfix <reason>]\n"
                 f"  python engine/resolve.py override {root} \"<reason>\"")
         return 1, head + "\n" + rows + acts
+    # remote + local_sha per spec §3. ref_heads maps each pushed remote_ref to its
+    # head — the attestation-gap detector (commit_hook.check_attestation_gap) and
+    # the interloper check above compare PER (remote, ref), so every ref of a
+    # multi-branch push needs its own attested head. local_sha/local_shas stay for
+    # legacy readers. A DEFERRED ref (inconclusive weak evaluation, QA round 7) gets
+    # no ref_heads entry this push — its first per-ref baseline waits for a
+    # conclusive evaluation.
+    stamped = {r: h for r, h in ref_heads.items() if r not in deferred}
+    att = {"repo_root": root, "remote": remote,
+           "local_sha": heads[-1] if heads else None,
+           "local_shas": heads, "ref_heads": stamped,
+           "n_commits": len(shas),
+           "override_id": (override or {}).get("override_id"),
+           "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if deferred:
+        att["deferred_refs"] = sorted(deferred)
+    rows_out = [att]
+    if deferred and stamped:
+        # Mixed push: the main row carries ref_heads, so legacy_attested_shas skips
+        # it — but a deferred ref's pushed head must still reach the WEAK legacy
+        # union (no ref identity is exactly what "deferred" means), or the next weak
+        # evaluation would see this very push's own gated commits as an escape and
+        # false-latch. A supplemental legacy-format row records those heads. (A push
+        # whose every ref deferred needs none: its main row's ref_heads is empty, so
+        # that row itself feeds the union.)
+        dheads = [ref_heads[r] for r in sorted(deferred)]
+        rows_out.append({"repo_root": root, "remote": remote,
+                         "local_sha": dheads[-1], "local_shas": dheads,
+                         "n_commits": 0, "override_id": None, "ts": att["ts"],
+                         "deferred_refs": sorted(deferred)})
     with open(ATTESTATIONS, "a", encoding="utf-8") as f:
-        # remote + local_sha per spec §3. ref_heads maps each pushed remote_ref to its
-        # head — the attestation-gap detector (commit_hook.check_attestation_gap) and
-        # the interloper check above compare PER (remote, ref), so every ref of a
-        # multi-branch push needs its own attested head. local_sha/local_shas stay for
-        # legacy readers.
-        f.write(json.dumps({"repo_root": root, "remote": remote,
-                            "local_sha": heads[-1] if heads else None,
-                            "local_shas": heads, "ref_heads": ref_heads,
-                            "n_commits": len(shas),
-                            "override_id": (override or {}).get("override_id"),
-                            "ts": time.strftime("%Y-%m-%d %H:%M:%S")},
-                           ensure_ascii=False) + "\n")
+        for row in rows_out:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
     ov = f" (override {override['override_id']})" if override else ""
     return 0, (f"crosscheck gate: {len(shas)} commit(s) reviewed, no open findings — "
                f"push allowed{ov}")

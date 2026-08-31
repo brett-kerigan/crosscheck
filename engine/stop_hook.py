@@ -259,7 +259,7 @@ def drain_queue(config, max_jobs=2):
         return
     for fn in sorted(os.listdir(QUEUE))[:max_jobs]:
         path = os.path.join(QUEUE, fn)
-        claim_tok = claim_key = None
+        claim_tok = None
         try:
             with open(path, encoding="utf-8") as f:
                 job = json.load(f)
@@ -273,11 +273,11 @@ def drain_queue(config, max_jobs=2):
                 # Reacquire the (repo_root, patch_id) claim before reviewing (QA round 4):
                 # without it the drain runs concurrently with the push sweep or a trigger
                 # on the SAME patch — the exact double-spend the claim exists to prevent.
-                # Held ⇒ skip and LEAVE THE JOB QUEUED for a later drain, never lose it.
-                claim_key = (common.repo_root(cwd), src["patch_id"])
-                claim_tok = commit_hook._claim(*claim_key)
+                # Held (a live reviewer's kernel lock) ⇒ skip and LEAVE THE JOB QUEUED for
+                # a later drain, never lose it. The lock is held for the drained review's
+                # whole duration, finalization included (released in the finally below).
+                claim_tok = commit_hook._claim(common.repo_root(cwd), src["patch_id"])
                 if claim_tok is None:
-                    claim_key = None  # held by a live reviewer: nothing of ours to release
                     continue
             os.remove(path)  # claim before running; a crash loses one job, never double-runs it
             # source passes through so a parked commit review drains as a commit review;
@@ -295,8 +295,8 @@ def drain_queue(config, max_jobs=2):
         except Exception:
             pass
         finally:
-            if claim_tok is not None and claim_key is not None:
-                commit_hook._release_claim(claim_tok, *claim_key)
+            if claim_tok is not None:
+                commit_hook._release_claim(claim_tok)
 
 
 if __name__ == "__main__":

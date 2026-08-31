@@ -1,7 +1,7 @@
 """Trigger main loop + coverage journal: frontier walk, patch-id keying, torn-journal
 tolerance, in-flight claims, observer identity. review_core.review is mocked — no seats,
 no spend (except the seat-error test, which mocks seats.run_seat under the real core)."""
-import inspect, io, json, os, subprocess, sys, time, types
+import inspect, io, json, os, subprocess, sys, types
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import commit_hook, common, review_core, seats, stop_hook, stream  # noqa: E402
 from test_commit_collect import CFG, _commit, _git, _repo  # noqa: E402
@@ -208,90 +208,57 @@ def test_seat_error_journals_review_error_not_covered(tmp_path, monkeypatch):
     assert commit_hook.reviewed_patch_ids(common.repo_root(d)) == set()
 
 
-def test_fresh_claim_prevents_review_stale_claim_does_not(tmp_path, monkeypatch):
+def test_contested_lock_skips_review_and_frees_on_release(tmp_path, monkeypatch):
     # Two concurrent triggers (two sessions, or trigger + push sweep) must not both spend
-    # on one (repo_root, patch_id): a FRESH claim file makes the second caller skip; a
-    # claim older than CLAIM_STALE_S is a crash leftover and is broken, not honored.
+    # on one (repo_root, patch_id): while a holder's kernel lock is held, the second
+    # caller skips — no review, no journal row, nothing of the holder's touched. After
+    # release the same patch reviews normally. The lock FILE is a stable address, never
+    # unlinked: it persists through release and re-acquisition.
     calls = []
     _isolate(tmp_path, monkeypatch, calls)
     d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
     pid = commit_hook.patch_id(d, sha)
-    claim = commit_hook._claim_path(common.repo_root(d), pid)
-    os.makedirs(os.path.dirname(claim), exist_ok=True)
-    open(claim, "w").close()                               # a concurrent reviewer holds it
-    assert commit_hook.review_commit(d, sha, CFG) is None  # skip: no review…
+    root = common.repo_root(d)
+    holder = commit_hook._claim(root, pid)                 # a concurrent reviewer holds it
+    assert holder is not None
+    assert commit_hook.review_commit(d, sha, CFG) is None  # contested: skip, no review…
     assert calls == []
     assert not os.path.exists(tmp_path / "commit_reviews.jsonl")  # …and no journal row
-    assert os.path.exists(claim)                           # the holder's claim is untouched
-    old = time.time() - commit_hook.CLAIM_STALE_S - 1
-    os.utime(claim, (old, old))                            # crash leftover, not a live reviewer
+    commit_hook._release_claim(holder)
     out = commit_hook.review_commit(d, sha, CFG)
-    assert out is not None and len(calls) == 1             # stale claim broken, review ran
-    assert not os.path.exists(claim)                       # and released afterwards
+    assert out is not None and len(calls) == 1             # freed: the review runs
+    assert os.path.exists(commit_hook._claim_path(root, pid))  # the file remains, by design
+    assert commit_hook._claim(root, pid) is not None       # and stays acquirable through it
 
 
-def test_old_claim_with_live_pid_is_honored_not_broken(tmp_path, monkeypatch):
-    # QA round 4 blocker: a review legitimately running longer than CLAIM_STALE_S had its
-    # claim broken on mtime alone and a second reviewer double-spent the same patch.
-    # Stale-break now requires BOTH: mtime past CLAIM_STALE_S AND the recorded pid dead.
-    calls = []
-    _isolate(tmp_path, monkeypatch, calls)
-    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
-    pid = commit_hook.patch_id(d, sha)
-    claim = commit_hook._claim_path(common.repo_root(d), pid)
-    os.makedirs(os.path.dirname(claim), exist_ok=True)
-    with open(claim, "w", encoding="utf-8") as f:  # a LIVE holder (this very process)
-        json.dump({"pid": os.getpid(), "start_ts": "2026-08-29 10:00:00"}, f)
-    old = time.time() - commit_hook.CLAIM_STALE_S - 60
-    os.utime(claim, (old, old))                            # old, but the holder is alive
-    assert commit_hook.review_commit(d, sha, CFG) is None  # honored: skip, no review
-    assert calls == [] and os.path.exists(claim)
-
-
-def test_dead_pid_stale_claim_is_broken(tmp_path, monkeypatch):
-    # The crash leftover really IS broken: mtime past CLAIM_STALE_S and the recorded pid
-    # no longer runs — the claim yields and the review proceeds.
-    calls = []
-    _isolate(tmp_path, monkeypatch, calls)
-    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
-    pid = commit_hook.patch_id(d, sha)
-    claim = commit_hook._claim_path(common.repo_root(d), pid)
-    os.makedirs(os.path.dirname(claim), exist_ok=True)
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()  # reaped: this pid is dead
-    with open(claim, "w", encoding="utf-8") as f:
-        json.dump({"pid": proc.pid, "start_ts": "2026-08-29 10:00:00"}, f)
-    old = time.time() - commit_hook.CLAIM_STALE_S - 60
-    os.utime(claim, (old, old))
-    out = commit_hook.review_commit(d, sha, CFG)
-    assert out is not None and len(calls) == 1  # dead holder: claim broken, review ran
-    assert not os.path.exists(claim)            # and released afterwards
-
-
-def test_release_after_takeover_leaves_new_owners_claim(tmp_path, monkeypatch):
-    # Read-check-unlink: after a takeover (another process deemed our claim stale, broke
-    # it, and re-claimed), our release must NOT unlink the new owner's claim file — that
-    # would reopen the double-spend window the claim exists to close.
+def test_killed_holders_lock_is_acquirable_after_exit_not_while_held(tmp_path, monkeypatch):
+    # Crash-safety is the kernel's, not a protocol's: while a REAL subprocess sleeps
+    # holding the lock, acquisition fails (contested); the moment the process dies, the
+    # kernel releases and the next contender simply acquires — no staleness window, no
+    # pid probing, no adjudication.
     monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
     root, patch = "/repo", "p1"
-    fd = commit_hook._claim(root, patch)
-    assert fd is not None
     path = commit_hook._claim_path(root, patch)
-    with open(path, "w", encoding="utf-8") as f:  # the takeover: a different pid owns it now
-        json.dump({"pid": os.getpid() + 1, "start_ts": "2026-08-29 10:00:00"}, f)
-    commit_hook._release_claim(fd, root, patch)
-    assert os.path.exists(path)  # the new owner's claim survives our release
-    assert json.loads(open(path, encoding="utf-8").read())["pid"] == os.getpid() + 1
-
-
-def test_claim_file_records_pid_and_start_ts(tmp_path, monkeypatch):
-    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
-    fd = commit_hook._claim("/repo", "p1")
-    assert fd is not None
-    data = json.loads(open(commit_hook._claim_path("/repo", "p1"), encoding="utf-8").read())
-    assert data["pid"] == os.getpid() and data["start_ts"]
-    commit_hook._release_claim(fd, "/repo", "p1")
-    assert not os.path.exists(commit_hook._claim_path("/repo", "p1"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    engine_dir = os.path.dirname(os.path.abspath(commit_hook.__file__))
+    child = (
+        "import os, sys, time\n"
+        f"sys.path.insert(0, {engine_dir!r})\n"
+        "import _locks\n"
+        f"fd = os.open({path!r}, os.O_CREAT | os.O_RDWR)\n"
+        "assert _locks.try_lock(fd)\n"
+        "print('locked', flush=True)\n"
+        "time.sleep(30)\n")
+    proc = subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE)
+    try:
+        assert proc.stdout.readline().strip() == b"locked"  # the child holds the lock…
+        assert commit_hook._claim(root, patch) is None      # …so acquisition is contested
+    finally:
+        proc.kill()
+        proc.wait()
+    tok = commit_hook._claim(root, patch)  # dead holder: the kernel already released
+    assert tok is not None
+    commit_hook._release_claim(tok)
 
 
 def test_task_id_carries_pid_and_stays_distinct_under_frozen_clock(tmp_path, monkeypatch):
@@ -424,10 +391,11 @@ def test_parked_artifact_drains_byte_identical_to_persisted(tmp_path, monkeypatc
 
 
 def test_drain_skips_patch_claimed_by_live_reviewer(tmp_path, monkeypatch):
-    # QA round 4 blocker: drain_queue ran a parked commit job with NO (repo_root, patch_id)
-    # claim, so it could review the same patch concurrently with the push sweep (double
-    # spend). The drain must reacquire the claim first — held ⇒ skip AND leave the job
-    # queued for a later drain, never lose it.
+    # QA round 4 blocker, re-pinned on kernel locks (round 7): drain_queue must
+    # reacquire the (repo_root, patch_id) claim before reviewing, or it runs
+    # concurrently with the push sweep or a trigger on the SAME patch (double spend).
+    # Held (a live reviewer's kernel lock) ⇒ skip AND leave the job queued for a later
+    # drain, never lose it — and once the holder releases, a later drain runs it.
     seen = []
     monkeypatch.setattr(review_core, "review",
                         lambda task, artifact, config, source=None:
@@ -439,10 +407,8 @@ def test_drain_skips_patch_claimed_by_live_reviewer(tmp_path, monkeypatch):
     monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)
     os.makedirs(tmp_path / "queue")
     root = common.repo_root(str(tmp_path))
-    claim = commit_hook._claim_path(root, "p_held")
-    os.makedirs(os.path.dirname(claim), exist_ok=True)
-    with open(claim, "w", encoding="utf-8") as f:  # a live concurrent reviewer holds it
-        json.dump({"pid": os.getpid(), "start_ts": "2026-08-29 10:00:00"}, f)
+    holder = commit_hook._claim(root, "p_held")  # a live concurrent reviewer holds it
+    assert holder is not None
     job = {"task": {"task_id": "t_held", "cwd": str(tmp_path), "task_type": "logic"},
            "artifact": "diff --git a/a.py b/a.py\n+x",
            "source": {"trigger": "commit", "commit": "c" * 40, "patch_id": "p_held",
@@ -453,165 +419,10 @@ def test_drain_skips_patch_claimed_by_live_reviewer(tmp_path, monkeypatch):
     assert seen == []                                        # no concurrent review
     assert os.path.isfile(tmp_path / "queue" / "j.json")     # still queued, not lost
     assert not os.path.exists(tmp_path / "cr.jsonl")         # and no coverage row
-    assert os.path.exists(claim)                             # the holder's claim untouched
-
-
-def test_legacy_format_claim_with_live_pid_is_honored(tmp_path, monkeypatch):
-    # QA round 5 blocker: a pre-upgrade claim file ("<pid> <timestamp>", space-separated
-    # leading pid — not JSON) parsed as "no readable pid" and fell into the mtime-only
-    # stale rule, so a LIVE long-running reviewer's claim was broken and double-spent.
-    # The legacy format must be parsed before falling back to mtime-only.
-    calls = []
-    _isolate(tmp_path, monkeypatch, calls)
-    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
-    pid = commit_hook.patch_id(d, sha)
-    claim = commit_hook._claim_path(common.repo_root(d), pid)
-    os.makedirs(os.path.dirname(claim), exist_ok=True)
-    with open(claim, "w", encoding="utf-8") as f:
-        f.write(f"{os.getpid()} 2026-08-29 10:00:00")  # pre-upgrade format, live holder
-    old = time.time() - commit_hook.CLAIM_STALE_S - 60
-    os.utime(claim, (old, old))                            # older than the window…
-    assert commit_hook.review_commit(d, sha, CFG) is None  # …but live: honored
-    assert calls == [] and os.path.exists(claim)
-
-
-def _stale_corpse(claim, pid, age=60):
-    """A verified-stale claim file: dead recorded pid, mtime past CLAIM_STALE_S."""
-    os.makedirs(os.path.dirname(claim), exist_ok=True)
-    with open(claim, "w", encoding="utf-8") as f:
-        json.dump({"pid": pid, "start_ts": "2026-08-29 10:00:00"}, f)
-    old = time.time() - commit_hook.CLAIM_STALE_S - age
-    os.utime(claim, (old, old))
-
-
-def test_outdated_stale_verdict_cannot_capture_a_completed_takeover(tmp_path, monkeypatch):
-    # QA round 6 blocker (replaces test_aba_losing_contender_backs_off_and_does_not_review,
-    # which pinned the rename/quarantine choreography): contender B judges the claim
-    # stale, then A completes a full takeover — verify-stale, unlink, O_EXCL create,
-    # under the adjudication mutex — before B acts. B's outdated verdict buys it
-    # nothing: acting means re-verifying under the mutex, where A's claim is fresh and
-    # live, so B backs off. A's claim survives byte-intact; nothing is renamed,
-    # quarantined, or restored on the way out.
-    calls = []
-    _isolate(tmp_path, monkeypatch, calls)
-    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
-    pid = commit_hook.patch_id(d, sha)
-    root = common.repo_root(d)
-    claim = commit_hook._claim_path(root, pid)
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()  # reaped: a genuinely dead holder
-    _stale_corpse(claim, proc.pid)
-    assert commit_hook._claim_is_stale(claim)      # B's verdict — outdated in a moment
-    tok_a = commit_hook._claim(root, pid)          # A's takeover completes first
-    assert tok_a is not None
-    assert not os.path.exists(commit_hook._mutex_path(root, pid))  # mutex: transition-scoped
-    assert commit_hook.review_commit(d, sha, CFG) is None  # B re-verifies and backs off
-    assert calls == []                                     # no review, no double spend
-    holder = json.loads(open(claim, encoding="utf-8").read())
-    assert holder == {"pid": tok_a["pid"], "start_ts": tok_a["start_ts"]}  # A's, intact
-    assert [f for f in os.listdir(os.path.dirname(claim))
-            if ".stale." in f or f.endswith(".adjud")] == []
-    commit_hook._release_claim(tok_a, root, pid)
-    assert not os.path.exists(claim)
-
-
-def test_claim_contested_while_adjudication_in_flight(tmp_path, monkeypatch):
-    # QA round 6: EVERY claim transition serializes on the per-(repo_root, patch_id)
-    # adjudication mutex. While another contender's adjudication is in flight (a live
-    # mutex file), a would-be taker must back off — even from a claim it judged stale.
-    # No review runs; the corpse and the mutex are the in-flight adjudicator's to
-    # settle, not ours to race.
-    calls = []
-    _isolate(tmp_path, monkeypatch, calls)
-    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
-    pid = commit_hook.patch_id(d, sha)
-    root = common.repo_root(d)
-    claim = commit_hook._claim_path(root, pid)
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()
-    _stale_corpse(claim, proc.pid)                 # a verified-stale corpse…
-    mutex = commit_hook._mutex_path(root, pid)
-    with open(mutex, "w", encoding="utf-8") as f:  # …under live adjudication elsewhere
-        json.dump({"pid": os.getpid(), "start_ts": "2026-08-30 10:00:00"}, f)
-    assert commit_hook.review_commit(d, sha, CFG) is None  # contested: skip
-    assert calls == []
-    assert os.path.exists(claim) and os.path.exists(mutex)  # nothing of theirs touched
-
-
-def test_fresh_create_contested_while_adjudication_in_flight(tmp_path, monkeypatch):
-    # The canonical claim is ABSENT but an adjudication is in flight: contender C must
-    # not O_EXCL a claim into the window someone else is deciding in — the fresh-create
-    # transition serializes on the mutex like every other one. Contested: no claim, no
-    # review (a queued job would stay queued).
-    calls = []
-    _isolate(tmp_path, monkeypatch, calls)
-    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
-    pid = commit_hook.patch_id(d, sha)
-    root = common.repo_root(d)
-    claim = commit_hook._claim_path(root, pid)
-    os.makedirs(os.path.dirname(claim), exist_ok=True)
-    mutex = commit_hook._mutex_path(root, pid)
-    with open(mutex, "w", encoding="utf-8") as f:  # a live adjudicator holds the mutex
-        json.dump({"pid": os.getpid(), "start_ts": "2026-08-30 10:00:00"}, f)
-    assert commit_hook.review_commit(d, sha, CFG) is None  # contested: skip
-    assert calls == []
-    assert not os.path.exists(claim)               # C created nothing
-    assert os.path.exists(mutex)                   # the adjudicator's mutex untouched
-
-
-def test_dead_pid_adjudication_mutex_is_broken(tmp_path, monkeypatch):
-    # A crashed adjudicator's mutex (recorded pid provably dead) must not wedge the
-    # patch: the next contender breaks it — pid-death is the ONLY break rule
-    # (adjudication is fast; no mtime-only break) — adjudicates normally, and the
-    # transition cleans up after itself.
-    calls = []
-    _isolate(tmp_path, monkeypatch, calls)
-    d = _repo(tmp_path); sha = _commit(d, "a.py", "x = 1\n")
-    pid = commit_hook.patch_id(d, sha)
-    root = common.repo_root(d)
-    claim = commit_hook._claim_path(root, pid)
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()
-    _stale_corpse(claim, proc.pid)                 # a stale corpse to take over
-    mutex = commit_hook._mutex_path(root, pid)
-    with open(mutex, "w", encoding="utf-8") as f:  # left by a CRASHED adjudicator
-        json.dump({"pid": proc.pid, "start_ts": "2026-08-30 10:00:00"}, f)
-    out = commit_hook.review_commit(d, sha, CFG)
-    assert out is not None and len(calls) == 1     # mutex broken, takeover ran, review ran
-    assert not os.path.exists(claim)               # released afterwards
-    assert not os.path.exists(mutex)               # and no mutex corpse left behind
-
-
-def test_release_verifies_pid_and_start_ts_pair(tmp_path, monkeypatch):
-    # Ownership token is the (pid, start_ts) PAIR: a same-pid claim with a different
-    # start_ts (a recycled pid, or a later claim minted by this same process) is NOT
-    # ours — release must leave it alone. pid-only verification unlinks it.
-    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
-    tok = commit_hook._claim("/repo", "p1")
-    assert tok is not None
-    path = commit_hook._claim_path("/repo", "p1")
-    with open(path, "w", encoding="utf-8") as f:  # same pid, different start_ts
-        json.dump({"pid": os.getpid(), "start_ts": "1999-01-01 00:00:00"}, f)
-    commit_hook._release_claim(tok, "/repo", "p1")
-    assert os.path.exists(path)  # not ours by the pair: survives our release
-
-
-def test_takeover_leaves_only_the_claim_file(tmp_path, monkeypatch):
-    # (Was test_takeover_cleans_own_quarantine_file, which pinned the .stale.* name.
-    # The rename choreography is gone — QA round 6 — so the mutex equivalent holds:
-    # after a stale takeover the claims dir holds ONLY the winner's claim file; the
-    # short-lived .adjud mutex never outlives the transition, and release leaves the
-    # dir empty.)
-    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
-    path = commit_hook._claim_path("/repo", "p1")
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()
-    _stale_corpse(path, proc.pid)
-    tok = commit_hook._claim("/repo", "p1")  # breaks the stale claim under the mutex
-    assert tok is not None
-    assert os.listdir(tmp_path / "claims") == [os.path.basename(path)]
-    commit_hook._release_claim(tok, "/repo", "p1")
-    assert os.listdir(tmp_path / "claims") == []
+    commit_hook._release_claim(holder)
+    stop_hook.drain_queue({"daily_cap_usd": 3.0, "repos": {}})
+    assert seen == ["t_held"]                                # a later drain runs it
+    assert not os.path.exists(tmp_path / "queue" / "j.json")
 
 
 def test_run_frontier_skips_pushed_commits(tmp_path, monkeypatch):

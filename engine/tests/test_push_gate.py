@@ -568,6 +568,80 @@ def test_gate_time_weak_baseline_covered_head_stays_silent(tmp_path, monkeypatch
     assert "GATE-GAP" not in [k for k, _l in events]
 
 
+def test_inconclusive_weak_check_defers_first_ref_stamped_baseline(tmp_path, monkeypatch):
+    # QA round 7: migration window, and the weak evaluation for the ref is
+    # INCONCLUSIVE (here: every legacy sha is pruned/unknown to this clone). The old
+    # behavior wrote the ref's FIRST ref_heads attestation anyway — establishing a
+    # baseline on unverified ground and absorbing any interloper forever. Now: warn,
+    # push still allowed (it gates normally on its own commits), NO ref_heads row for
+    # the ref, latches untouched — and the next conclusive clean push establishes it.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _legacy_row(root, "f" * 40)          # a legacy promise this clone cannot verify
+    _git(d, "push", "-q", "origin", "main")
+    s2 = _commit(d, "b.py", "y = 2\n", "two")
+    _journal(d, s2)
+    code, msg = push_gate.decide([f"refs/heads/main {s2} refs/heads/main {s1}"], d, CFG,
+                                 remote="origin")
+    assert code == 0 and "push allowed" in msg           # the push itself proceeds
+    assert any(k == "GAP-CHECK" and "inconclusive — baseline not established" in line
+               for k, line in events)                    # warned, with the cause
+    assert "GATE-GAP" not in [k for k, _l in events]     # latches untouched…
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root not in health.get("gate_gap", {})        # …either way
+    assert push_gate.attested_ref_heads(root) == {}      # no ref_heads row for the ref
+    assert s2 in push_gate.legacy_attested_shas(root)    # head recorded ref-unstamped
+    _git(d, "push", "-q", "origin", "main")              # the allowed push lands
+    s3 = _commit(d, "c.py", "z = 3\n", "three")
+    _journal(d, s3)
+    events.clear()
+    code, _ = push_gate.decide([f"refs/heads/main {s3} refs/heads/main {s2}"], d, CFG,
+                               remote="origin")          # weak union now verifiable: s2
+    assert code == 0
+    assert not any("baseline not established" in line for _k, line in events)
+    assert push_gate.attested_ref_heads(root) == {
+        ("origin", "refs/heads/main"): [s3]}             # conclusive: established now
+    _git(d, "push", "-q", "origin", "main")
+    assert commit_hook.check_attestation_gap(d) is True  # and the gap check agrees
+
+
+def test_mixed_push_defers_only_the_inconclusive_ref(tmp_path, monkeypatch):
+    # The deferral is per-ref: in a multi-ref push where one ref's weak evaluation is
+    # inconclusive, the other ref's ref-stamped attestation is unaffected, the
+    # deferred ref gets no ref_heads entry, and its pushed head still reaches the
+    # weak legacy union (the supplemental legacy-format row) — so the next evaluation
+    # of the deferred ref is conclusive, never a false escape of this push's own
+    # gated commits.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _legacy_row(root, "f" * 40)          # a legacy promise this clone cannot verify
+    _journal(d, s1)
+    code, _ = push_gate.decide([f"refs/heads/main {s1} refs/heads/main {Z40}"], d, CFG,
+                               remote="origin")  # main gains a ref-stamped baseline
+    assert code == 0
+    _git(d, "push", "-q", "origin", "main")
+    _git(d, "push", "-q", "origin", "main:feature")  # feature exists remotely, unstamped
+    s2 = _commit(d, "b.py", "y = 2\n", "two")
+    _journal(d, s2)
+    events.clear()
+    code, msg = push_gate.decide(
+        [f"refs/heads/main {s2} refs/heads/main {s1}",
+         f"refs/heads/main {s2} refs/heads/feature {s1}"], d, CFG, remote="origin")
+    assert code == 0 and "push allowed" in msg
+    assert any(k == "GAP-CHECK" and "refs/heads/feature" in line
+               and "baseline not established" in line for k, line in events)
+    attested = push_gate.attested_ref_heads(root)
+    assert attested[("origin", "refs/heads/main")] == [s1, s2]  # main: unaffected
+    assert ("origin", "refs/heads/feature") not in attested     # feature: deferred
+    assert s2 in push_gate.legacy_attested_shas(root)  # via the supplemental row
+    _git(d, "push", "-q", "origin", "main:main", "main:feature")
+    events.clear()
+    assert commit_hook.check_attestation_gap(d) is True  # conclusive, no false escape
+    assert "GATE-GAP" not in [k for k, _l in events]
+
+
 def test_mixed_ref_stamped_and_legacy_state_still_fires_migrate_warning(tmp_path, monkeypatch):
     # QA round 6 should-fix: the migrate warning fired only when the repo had ZERO
     # ref-stamped rows anywhere. Mixed state — main ref-stamped, another ref still

@@ -124,6 +124,14 @@ point of authority around the same pipeline:
   and is reviewed as the new shipping unit (a rewrite that leaves the diff identical — a
   message-only amend, a squash of already-reviewed content into one equal diff — keeps its
   patch-id and its review).
+- **One reviewer per patch (`engine/state/claims/`).** Concurrent reviewers — a second session's
+  trigger, the push-time sweep, the queue drain — are kept off the same patch by kernel advisory
+  locks: one stable lock file per (repo, patch-id), locked (`flock` on POSIX, `msvcrt.locking` on
+  Windows) for the duration of a review; a contender that cannot take the lock skips, and a parked
+  job stays queued for a later drain. Operator recovery: there is nothing to do. The kernel
+  releases a lock the moment its holding process exits — crashes included — and the files
+  themselves are inert addresses that are never unlinked, so files accumulating in
+  `engine/state/claims/` are safe to leave in place.
 - **The gated push (`push_gate.py`).** A pre-push hook installed by
   `python engine/install_gate.py <repo_root>`. At `git push` it sweeps any straggler commits
   through the same review synchronously, then blocks while any `open` convergent finding exists

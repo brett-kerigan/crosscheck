@@ -5,13 +5,12 @@ import hashlib, json, os, subprocess, sys, time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
-import common, install_gate, resolve, routing, review_core, seats, stream  # noqa: E402
+import _locks, common, install_gate, resolve, routing, review_core, seats, stream  # noqa: E402
 
 COMMIT_REVIEWS = os.path.join(BASE_DIR, "commit_reviews.jsonl")
 ARTIFACTS = os.path.join(BASE_DIR, "artifacts")
 HEALTH = os.path.join(BASE_DIR, "health.json")
 CLAIMS = os.path.join(BASE_DIR, "state", "claims")
-CLAIM_STALE_S = 15 * 60  # a claim this old is a crash leftover, not a live reviewer
 _git = common.git
 
 
@@ -430,189 +429,44 @@ def _claim_path(repo_root, pid):
     return os.path.join(CLAIMS, key + ".claim")
 
 
-def _claim_holder(path):
-    """(pid, start_ts) recorded in a claim file — the ownership token. JSON
-    {pid, start_ts} is the current format; the pre-upgrade format was plain
-    "<pid> <timestamp>" (space-separated, leading pid) and still identifies its holder
-    (QA round 5: a live pre-upgrade claim keeps its guarantee — it must not fall
-    through to the mtime-only rule and be broken mid-review). (None, None) only for
-    genuinely unparseable content: empty or torn writes."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            raw = f.read()
-    except OSError:
-        return None, None
-    try:
-        row = json.loads(raw)
-        return int(row["pid"]), row.get("start_ts")
-    except Exception:
-        pass
-    parts = raw.split(None, 1)
-    try:
-        return int(parts[0]), (parts[1].strip() or None) if len(parts) > 1 else None
-    except (IndexError, ValueError):
-        return None, None
-
-
-def _claim_holder_pid(path):
-    """The pid recorded in a claim file, or None (empty, torn, unparseable content)."""
-    return _claim_holder(path)[0]
-
-
-def _pid_alive(pid):
-    """Is this pid a running process? PermissionError means it EXISTS but is someone
-    else's — alive. Only a definite lookup failure counts as dead; anything unprovable
-    honors the claim (the safe failure direction for an exclusivity arbiter)."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except Exception:
-        return True  # PermissionError et al.: exists, or cannot prove death
-    return True
-
-
-def _claim_is_stale(path):
-    """A claim is a crash leftover only when BOTH hold: mtime past CLAIM_STALE_S AND the
-    recorded holder pid is not alive (QA round 4: a review legitimately running longer
-    than the window had its claim broken on mtime alone and was double-spent). A claim
-    file with no readable pid — torn write, legacy format — falls back to mtime alone:
-    aliveness is unknowable, and honoring it forever would wedge the patch."""
-    try:
-        if time.time() - os.path.getmtime(path) <= CLAIM_STALE_S:
-            return False
-    except OSError:
-        return False  # raced with the holder releasing it — treat as held
-    holder = _claim_holder_pid(path)
-    return holder is None or not _pid_alive(holder)
-
-
-def _unlink_quiet(path):
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-
-
-def _mutex_path(repo_root, pid):
-    """The (repo_root, patch_id) ADJUDICATION MUTEX file, beside its claim."""
-    return _claim_path(repo_root, pid) + ".adjud"
-
-
-def _acquire_mutex(mpath):
-    """Acquire the adjudication mutex: its own O_CREAT|O_EXCL file (<claim>.adjud)
-    recording {pid, start_ts}, held only for the instant a claim transition takes.
-    Returns the open fd, or None — CONTESTED, an adjudication is in flight elsewhere
-    and the caller must back off without touching the claim. Stale-break: ONLY a
-    provably dead recorded pid (_pid_alive: os.kill(pid, 0), PermissionError = alive)
-    — adjudication is fast, so there is no mtime-only break; unreadable content
-    honors the mutex (the safe failure direction for an exclusivity arbiter)."""
-    os.makedirs(os.path.dirname(mpath), exist_ok=True)
-    for _ in range(2):  # at most one dead-holder break, then one retry of the create
-        try:
-            fd = os.open(mpath, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            holder = _claim_holder_pid(mpath)  # same {pid, start_ts} format as claims
-            if holder is None or _pid_alive(holder):
-                return None  # live, or unprovable: contested
-            _unlink_quiet(mpath)  # a CRASHED adjudicator's leftover: break it
-            continue
-        try:
-            os.write(fd, json.dumps({"pid": os.getpid(),
-                                     "start_ts": time.strftime("%Y-%m-%d %H:%M:%S")},
-                                    ensure_ascii=False).encode("utf-8"))
-        except OSError:
-            pass  # unreadable content only makes the mutex unbreakable-until-we-exit
+def _claim(repo_root, pid):
+    """Exclusive in-flight claim on (repo_root, patch_id) — round-2 #9 closure. Two
+    concurrent triggers (two sessions' Stop hooks, a trigger racing the push sweep, or
+    the queue drain) must not both spend seats on one patch. The arbiter is a KERNEL
+    advisory lock (QA round 7 verdict after three rounds of existence-file claims:
+    any protocol that identifies a claim by reading its file and takes it over by
+    unlinking has an unfixable read-then-unlink ABA — the primitive itself had to
+    change): the lock file is a stable per-(repo_root, patch_id) path under
+    state/claims/, created once and NEVER unlinked; holding the claim is holding a
+    non-blocking exclusive lock on its open fd (_locks.try_lock — fcntl.flock on
+    POSIX, msvcrt.locking on Windows) for the review's whole duration. Returns the
+    open locked fd, or None — CONTESTED: another process holds the lock and the
+    caller skips (the journal, not the claim, is coverage, so the frontier/gate
+    naturally re-checks; a queued job stays queued for a later drain). Crash-safety
+    is the kernel's: a dead holder's lock vanishes with its process, however it died,
+    so the next contender simply acquires — no pid tokens, no staleness windows, no
+    adjudication, nothing to break."""
+    path = _claim_path(repo_root, pid)
+    os.makedirs(CLAIMS, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR)
+    if _locks.try_lock(fd):
         return fd
-    return None  # the broken mutex was re-taken before our create landed: contested
-
-
-def _release_mutex(fd, mpath):
-    """No ownership check needed: while we run, our recorded pid is alive, so no other
-    contender's break rule can fire — the file at mpath is necessarily ours."""
     try:
         os.close(fd)
     except OSError:
         pass
-    _unlink_quiet(mpath)
+    return None  # a concurrent reviewer holds the kernel lock: contested
 
 
-def _claim(repo_root, pid):
-    """Exclusive in-flight claim on (repo_root, patch_id) — round-2 #9 closure. Two
-    concurrent triggers (two sessions' Stop hooks, a trigger racing the push sweep, or
-    the queue drain) must not both spend seats on one patch: O_CREAT|O_EXCL is the
-    atomic arbiter. Returns an ownership token ({fd, pid, start_ts} — _release_claim
-    verifies the PAIR), or None when the claim is held or contested (caller skips —
-    the journal, not the claim, is coverage, so the frontier/gate naturally re-checks).
-
-    EVERY claim transition — fresh create, staleness verification, stale takeover,
-    release — happens while holding the per-(repo_root, patch_id) adjudication mutex
-    (QA round 6: the old rename/quarantine/restore choreography was unsound — the
-    rename-back could replace a third contender's valid claim on POSIX, or strand a
-    live claim in quarantine). Takeover is verify-stale (per _claim_is_stale, legacy
-    '<pid> <ts>' claims included) → unlink → O_EXCL create, all under the mutex; the
-    claim file itself is never renamed or restored. A staleness verdict formed before
-    the mutex was held is worthless by construction: whoever holds the mutex
-    re-verifies inside it, so a contender whose corpse was already taken over sees
-    the new owner's live claim and backs off. Mutex contention is CONTESTED: return
-    None — no review, and a queued job stays queued for a later drain."""
-    path = _claim_path(repo_root, pid)
-    os.makedirs(CLAIMS, exist_ok=True)
-    mpath = _mutex_path(repo_root, pid)
-    mfd = _acquire_mutex(mpath)
-    if mfd is None:
-        return None  # an adjudication is in flight elsewhere: contested, skip
+def _release_claim(fd):
+    """Close the fd; the kernel drops the lock with it. The lock FILE stays on disk —
+    it is a stable address, not an ownership token, so there is nothing to verify and
+    nothing to unlink (unlinking would reintroduce the very ABA the kernel lock
+    closed: a contender locking a doomed inode while a new file takes the path)."""
     try:
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            if not _claim_is_stale(path):  # verified UNDER the mutex, never before it
-                return None  # a live (or unprovably dead) reviewer holds it
-            _unlink_quiet(path)  # verified-stale takeover: unlink + fresh O_EXCL create
-            try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                return None  # unreachable while we hold the mutex; stay contested-safe
-        token = {"fd": fd, "pid": os.getpid(),
-                 "start_ts": time.strftime("%Y-%m-%d %H:%M:%S")}
-        try:
-            os.write(fd, json.dumps({"pid": token["pid"], "start_ts": token["start_ts"]},
-                                    ensure_ascii=False).encode("utf-8"))
-        except OSError:
-            pass  # unreadable content degrades to the mtime-only stale rule
-        return token
-    finally:
-        _release_mutex(mfd, mpath)
-
-
-def _release_claim(token, repo_root, pid):
-    """Read-check-unlink on the ownership PAIR (pid, start_ts), under the adjudication
-    mutex like every other transition: unlink only while the file still records BOTH
-    of our token's values. After a takeover (another process deemed this claim stale
-    and re-claimed under the mutex), a blind unlink would silently destroy the new
-    owner's exclusivity — and pid alone is ABA-prone (QA round 5): a recycled pid, or
-    a later claim minted by this same process, passes a pid-only check while being
-    someone else's claim. If the mutex stays contested through the brief retries,
-    leave the claim in place: our pid is live, so nobody else can break it, and the
-    stale rules reclaim it once we exit — exclusivity is never traded for tidiness."""
-    try:
-        os.close(token["fd"])
-    except (KeyError, TypeError, OSError):
+        os.close(fd)
+    except (TypeError, OSError):
         pass
-    path = _claim_path(repo_root, pid)
-    mpath = _mutex_path(repo_root, pid)
-    for _ in range(3):  # adjudications are fast: a beat of patience, then give up safely
-        mfd = _acquire_mutex(mpath)
-        if mfd is not None:
-            break
-        time.sleep(0.02)
-    else:
-        return
-    try:
-        if _claim_holder(path) == (token.get("pid"), token.get("start_ts")):
-            _unlink_quiet(path)
-    finally:
-        _release_mutex(mfd, mpath)
 
 
 def _mark_commit_duplicates(task_id, repo_root):
@@ -705,7 +559,7 @@ def review_commit(cwd, sha, config, reviewed=None):
             outcome = review_core.review(task, artifact, config, source=source)
         return finalize_commit_review(task, outcome, source)
     finally:
-        _release_claim(claim, root, pid)
+        _release_claim(claim)
 
 
 def run_frontier(cwd, config, cap=50):
