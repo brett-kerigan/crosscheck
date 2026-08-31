@@ -358,6 +358,127 @@ def test_gap_check_skips_ungated_repo_and_empty_baseline(tmp_path, monkeypatch):
     assert events == []
 
 
+def _gated_remote(tmp_path, monkeypatch):
+    """Shared gap-test scaffolding: tmp repo + bare origin, registered as gated, HEALTH
+    and stream isolated. Returns (repo_dir, repo_root, events)."""
+    monkeypatch.setattr(install_gate, "GATE_INSTALLS", str(tmp_path / "gate_installs.json"))
+    monkeypatch.setattr(commit_hook, "HEALTH", str(tmp_path / "health.json"))
+    events = []
+    monkeypatch.setattr(stream, "emit", lambda kind, line, **f: events.append((kind, line)))
+    d = _repo(tmp_path)
+    root = common.repo_root(d)
+    remote = str(tmp_path / "origin.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True, capture_output=True)
+    _git(d, "remote", "add", "origin", remote)
+    with open(tmp_path / "gate_installs.json", "w", encoding="utf-8") as f:
+        json.dump({root: {"shim_sha256": "n/a for this test", "ts": "t"}}, f)
+    return d, root, events
+
+
+def test_no_verify_push_hidden_under_another_refs_attested_head_is_caught(tmp_path, monkeypatch):
+    # QA round 4 blocker: detection compared each remote head against the UNION of all
+    # attested heads, so a --no-verify push to ref B whose commits happened to sit under
+    # ref A's attested history was invisible. Comparison is per (remote, ref) now: a push
+    # to B counts only against heads attested FOR B.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _journal(d, s1)
+    code, _ = push_gate.decide([f"refs/heads/main {s1} refs/heads/main {Z40}"], d, CFG,
+                               remote="origin")
+    assert code == 0
+    _git(d, "push", "-q", "origin", "main")
+    _git(d, "branch", "feature")  # feature gets its own gated push + attestation at s1
+    code, _ = push_gate.decide([f"refs/heads/feature {s1} refs/heads/feature {Z40}"], d,
+                               CFG, remote="origin")
+    assert code == 0
+    _git(d, "push", "-q", "origin", "feature")
+    s2 = _commit(d, "b.py", "y = 2\n", "two")
+    _journal(d, s2)
+    code, _ = push_gate.decide([f"refs/heads/main {s2} refs/heads/main {s1}"], d, CFG,
+                               remote="origin")
+    assert code == 0
+    _git(d, "push", "-q", "origin", "main")
+    assert commit_hook.check_attestation_gap(d) is True  # every ref at an attested head
+    assert "GATE-GAP" not in [k for k, _l in events]
+    # The bypass: feature is force-fed s2 with --no-verify. s2 IS attested — but for
+    # refs/heads/main. The old union check stayed silent here; per-ref must catch it.
+    _git(d, "push", "-q", "--no-verify", "origin", "main:feature")
+    assert commit_hook.check_attestation_gap(d) is False
+    assert "GATE-GAP" in [k for k, _l in events]
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root in health["gate_gap"]
+
+
+def test_gap_check_git_failure_is_inconclusive_never_latches_or_clears(tmp_path, monkeypatch):
+    # A detector must not turn its own failure into a verdict: any git failure during the
+    # check makes it INCONCLUSIVE — warn, return None, keep every latch exactly as it was
+    # (an existing latch is not cleared; no new latch is set).
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _journal(d, s1)
+    code, _ = push_gate.decide([f"refs/heads/main {s1} refs/heads/main {Z40}"], d, CFG,
+                               remote="origin")
+    assert code == 0
+    _git(d, "push", "-q", "origin", "main")
+    with open(tmp_path / "health.json", "w", encoding="utf-8") as f:
+        json.dump({"gate_gap": {root: "2026-08-29 10:00:00"}}, f)  # a real past gap latch
+    monkeypatch.setattr(common, "git_rc", lambda cwd, *a, **k: (128, ""))
+    assert commit_hook.check_attestation_gap(d) is None  # neither clean nor gap
+    assert any("inconclusive" in line for _k, line in events)
+    assert "GATE-GAP" not in [k for k, _l in events]
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert health["gate_gap"] == {root: "2026-08-29 10:00:00"}  # latch NOT cleared
+    with open(tmp_path / "health.json", "w", encoding="utf-8") as f:
+        json.dump({}, f)  # and from a clean slate…
+    assert commit_hook.check_attestation_gap(d) is None
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert health.get("gate_gap", {}) == {}  # …no new latch either
+
+
+def test_interloper_push_detected_at_next_gated_push(tmp_path, monkeypatch):
+    # Gate-time interloper detection (QA round 4): a --no-verify push moved the remote
+    # head to a sha no attested push to that ref recorded. The NEXT gated push sees that
+    # head on its pre-push line, latches GATE-GAP immediately — the interloping commits
+    # were pushed around the gate — and still gates the current push normally.
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _journal(d, s1)
+    code, _ = push_gate.decide([f"refs/heads/main {s1} refs/heads/main {Z40}"], d, CFG,
+                               remote="origin")
+    assert code == 0
+    _git(d, "push", "-q", "origin", "main")
+    s2 = _commit(d, "b.py", "y = 2\n", "sneak")     # pushed around the gate
+    _git(d, "push", "-q", "--no-verify", "origin", "main")
+    s3 = _commit(d, "c.py", "z = 3\n", "three")
+    _journal(d, s2); _journal(d, s3)
+    events.clear()
+    code, msg = push_gate.decide([f"refs/heads/main {s3} refs/heads/main {s2}"], d, CFG,
+                                 remote="origin")
+    assert code == 0 and "push allowed" in msg      # the current push gates normally
+    assert "GATE-GAP" in [k for k, _l in events]    # and the interloper latched
+    health = json.load(open(tmp_path / "health.json", encoding="utf-8"))
+    assert root in health["gate_gap"]
+
+
+def test_gap_check_ignores_refs_with_no_attestation_history(tmp_path, monkeypatch):
+    # Zero-attestation refs stay silent: a ref never gated-pushed promised nothing, so a
+    # --no-verify push creating it raises no gap (and no false alarm on fresh installs).
+    _isolate(tmp_path, monkeypatch)
+    d, root, events = _gated_remote(tmp_path, monkeypatch)
+    s1 = _commit(d, "a.py", "x = 1\n", "one")
+    _journal(d, s1)
+    code, _ = push_gate.decide([f"refs/heads/main {s1} refs/heads/main {Z40}"], d, CFG,
+                               remote="origin")
+    assert code == 0
+    _git(d, "push", "-q", "origin", "main")
+    _git(d, "push", "-q", "--no-verify", "origin", "main:wild")  # never-attested ref
+    assert commit_hook.check_attestation_gap(d) is True
+    assert "GATE-GAP" not in [k for k, _l in events]
+
+
 # --- (j) a sweep that ran a review leaves a fresh findings page ---------------------------
 
 def test_sweep_that_reviews_rerenders_findings_view(tmp_path, monkeypatch):

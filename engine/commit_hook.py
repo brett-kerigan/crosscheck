@@ -68,16 +68,36 @@ def verify_gate(cwd):
     return False
 
 
+def latch_gate_gap(root, refs, message):
+    """Emit GATE-GAP and latch health.json for this repo (session_hook warns every
+    session) — shared by check_attestation_gap and push_gate.decide's gate-time
+    interloper detector, so both paths latch identically."""
+    stream.emit("GATE-GAP", message, repo_root=root, refs=sorted(refs))
+    try:
+        with open(HEALTH, encoding="utf-8") as f:
+            h = json.load(f)
+    except Exception:
+        h = {}
+    latches = h.get("gate_gap") if isinstance(h.get("gate_gap"), dict) else {}
+    latches[root] = time.strftime("%Y-%m-%d %H:%M:%S")
+    _stamp_health(gate_gap=latches)
+
+
 def check_attestation_gap(cwd):
-    """Attestation-gap detection (spec §3), the GATE-TAMPER pattern's sibling: for a
-    GATED repo, every remote-tracking head must be attested — equal to an attested pushed
-    head, or made entirely of commits some attested push carried (rev-list ancestry
-    against the UNION of attested local_shas; the union, not only the last row, so a
-    multi-branch repo does not false-alarm). A head carrying commits no attestation
-    covers means a push bypassed the gate (--no-verify, or a push from an ungated
-    clone): emit GATE-GAP, latch health.json per-repo (session_hook warns every
-    session). A later clean pass — an attested push whose head covers the remote —
-    clears the latch. Detection, never prevention. Returns False when a gap is found."""
+    """Attestation-gap detection (spec §3), the GATE-TAMPER pattern's sibling — per
+    (remote, ref): for a GATED repo, each remote-tracking ref's head must be made
+    entirely of commits reachable from a head some attested gated push recorded FOR
+    THAT REMOTE AND REF. Never a cross-ref union (QA round 4): a bypassed push to ref B
+    whose commits happen to sit under ref A's attested history is still a bypass of B.
+    A ref with zero attestation history stays silent — nothing was promised for it
+    (fresh installs, pre-ref_heads legacy rows, never-gated refs). Every git call is
+    rc-aware: ANY git failure makes the whole check INCONCLUSIVE — warn, return None,
+    and neither clear an existing latch nor set a new one (a detector must not turn
+    its own failure into a verdict either way). A gap latches via latch_gate_gap; a
+    later clean pass clears the latch. Detection, never prevention — and a bypassed
+    commit absorbed under a later gated push of its descendant to the same ref is
+    caught at that later push by push_gate.decide's interloper check, not here.
+    Returns True (clean), False (gap found), None (inconclusive)."""
     import push_gate  # lazy: push_gate imports commit_hook at module load
     root = common.repo_root(cwd)
     try:
@@ -87,49 +107,68 @@ def check_attestation_gap(cwd):
         gated = False
     if not gated:
         return True  # not a gated repo: nothing was promised, nothing to detect
-    attested = []
-    if os.path.isfile(push_gate.ATTESTATIONS):
-        with open(push_gate.ATTESTATIONS, encoding="utf-8") as f:
-            for line in f:
-                try:
-                    row = json.loads(line)
-                except Exception:
-                    continue
-                if row.get("repo_root") != root:
-                    continue
-                attested += (row.get("local_shas")
-                             or ([row["local_sha"]] if row.get("local_sha") else []))
-    # Keep only shas git still knows: a pruned or rewritten attested sha would make
-    # rev-list die — and common.git would swallow the death into a silent PASS, the
-    # wrong failure direction for a detector.
-    attested = [a for a in dict.fromkeys(attested)
-                if _git(cwd, "rev-parse", "--verify", "--quiet", a + "^{commit}").strip()]
+    attested = push_gate.attested_ref_heads(root)
     if not attested:
-        return True  # nothing attested yet (fresh install, legacy rows): no baseline
+        return True  # nothing ref-stamped attested yet: no baseline, no promise
+
+    def _inconclusive(what):
+        stream.emit("GAP-CHECK", f"⚠ gap check inconclusive — {what} failed in {root}; "
+                    f"attestation-gap latches left unchanged", repo_root=root)
+        return None
+
+    rc, out = common.git_rc(cwd, "for-each-ref", "refs/remotes",
+                            "--format=%(objectname) %(refname)", big=True)
+    if rc != 0:
+        return _inconclusive("git for-each-ref")
+    verified = {}  # sha -> known-to-git, cached across refs sharing attested heads
     gaps = []
-    for line in _git(cwd, "for-each-ref", "refs/remotes",
-                     "--format=%(objectname) %(refname:short)", big=True).splitlines():
+    for line in out.splitlines():
         parts = line.split(None, 1)
-        if not parts:
+        if len(parts) != 2 or not parts[1].startswith("refs/remotes/"):
             continue
-        head, name = parts[0], (parts[1] if len(parts) > 1 else parts[0])
-        # non-empty => the head reaches commits reachable from NO attested pushed head
-        if _git(cwd, "rev-list", "-n", "1", head, "--not", *attested, big=True).strip():
-            gaps.append(name)
+        head, short = parts[0], parts[1][len("refs/remotes/"):]
+        remote_name, _, branch = short.partition("/")
+        if not branch:
+            continue
+        # Keep only attested shas git still knows: a pruned or rewritten attested sha
+        # would make rev-list die. rev-parse's rc 1 with no output is its own "unknown
+        # object" — a semantic no, dropped; any OTHER failure is infrastructure.
+        known = []
+        for a in dict.fromkeys(attested.get((remote_name, "refs/heads/" + branch), [])):
+            if a not in verified:
+                rc2, o2 = common.git_rc(cwd, "rev-parse", "--verify", "--quiet",
+                                        a + "^{commit}")
+                if rc2 == 0 and o2.strip():
+                    verified[a] = True
+                elif rc2 == 1 and not o2.strip():
+                    verified[a] = False
+                else:
+                    return _inconclusive("git rev-parse")
+            if verified[a]:
+                known.append(a)
+        if not known:
+            continue  # zero-attestation ref (or fully pruned baseline): silent
+        # non-empty => the head reaches commits reachable from NO attested head OF
+        # THIS remote/ref — commits some push smuggled past the gate
+        rc3, o3 = common.git_rc(cwd, "rev-list", "-n", "1", head, "--not", *known,
+                                big=True)
+        if rc3 != 0:
+            return _inconclusive("git rev-list")
+        if o3.strip():
+            gaps.append(short)
+    if gaps:
+        latch_gate_gap(root, sorted(gaps),
+                       f"⚠ remote head(s) {', '.join(sorted(gaps))} in {root} carry "
+                       f"commits no attested gated push to that ref recorded — a push "
+                       f"bypassed the gate (--no-verify, or an ungated clone). "
+                       f"Detected, not prevented.")
+        return False
     try:
         with open(HEALTH, encoding="utf-8") as f:
             h = json.load(f)
     except Exception:
         h = {}
     latches = h.get("gate_gap") if isinstance(h.get("gate_gap"), dict) else {}
-    if gaps:
-        stream.emit("GATE-GAP", f"⚠ remote head(s) {', '.join(sorted(gaps))} in {root} carry "
-                    f"commits no attested gated push recorded — a push bypassed the gate "
-                    f"(--no-verify, or an ungated clone). Detected, not prevented.",
-                    repo_root=root, refs=sorted(gaps))
-        latches[root] = time.strftime("%Y-%m-%d %H:%M:%S")
-        _stamp_health(gate_gap=latches)
-        return False
     if root in latches:
         del latches[root]
         _stamp_health(gate_gap=latches)

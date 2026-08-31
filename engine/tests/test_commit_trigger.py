@@ -374,6 +374,55 @@ def test_drained_commit_job_finalizes_as_commit_review(tmp_path, monkeypatch):
     assert renders == [1]  # page regenerated
 
 
+def test_parked_artifact_drains_byte_identical_to_persisted(tmp_path, monkeypatch):
+    # End-to-end park fidelity (QA round 4): a 100k-char commit artifact parks over cap.
+    # The queue record must hold the FITTED text — byte-equal to the persisted
+    # artifacts/<task_id>.diff, truncation marker included — and the drained review's
+    # packet must contain that exact text as its change section, so findings.html's
+    # "exactly what reviewers saw" claim holds across a park/drain cycle.
+    monkeypatch.setattr(commit_hook, "COMMIT_REVIEWS", str(tmp_path / "cr.jsonl"))
+    monkeypatch.setattr(commit_hook, "ARTIFACTS", str(tmp_path / "artifacts"))
+    monkeypatch.setattr(commit_hook, "CLAIMS", str(tmp_path / "claims"), raising=False)
+    monkeypatch.setattr(review_core, "QUEUE", str(tmp_path / "queue"))
+    monkeypatch.setattr(review_core, "FINDINGS", str(tmp_path / "findings.jsonl"))
+    monkeypatch.setattr(review_core, "AUDITS_DIR", str(tmp_path / "audits"))
+    monkeypatch.setattr(stop_hook, "QUEUE", str(tmp_path / "queue"))
+    monkeypatch.setattr(stop_hook, "TASKS", str(tmp_path / "tasks.jsonl"))
+    monkeypatch.setattr(stream, "emit", lambda *a, **k: None)
+    d = _repo(tmp_path)
+    big = "\n".join(f"x{i} = {i}" for i in range(9000))  # ~100k chars committed
+    sha = _commit(d, "a.py", big + "\n", "big change")
+    cfg = {"ignore_exts": [".md"], "gemini_enabled": True, "daily_cap_usd": 3.0,
+           "singleton_escalation_enabled": True,
+           "packet_caps": {"change_chars": 40000},
+           "seats": {"mini": {"family": "openai", "tier": "standard"},
+                     "gemini": {"family": "google", "tier": "standard"}}, "repos": {}}
+    monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 99.0)  # over cap: park
+    assert commit_hook.review_commit(d, sha, cfg) == {"status": "parked-over-cap"}
+    [qfn] = os.listdir(tmp_path / "queue")
+    job = json.load(open(tmp_path / "queue" / qfn, encoding="utf-8"))
+    persisted = open(job["source"]["artifact_path"], encoding="utf-8").read()
+    assert "[REVIEW PACKET TRUNCATED" in job["artifact"]
+    assert job["artifact"] == persisted  # queued == persisted, byte-for-byte
+    clean = {"bug_found": False, "location": None, "defect_type": None,
+             "defect_subject": None, "mechanism": None, "confidence": "high"}
+    packets = []
+
+    def seat_ok(seat, packet, task_id, config, repo=None):
+        packets.append(packet)
+        return {"seat": seat, "model": "fake-" + seat, "parsed": dict(clean),
+                "in_tokens": 1, "out_tokens": 1, "cost_est_usd": 0.0}
+
+    monkeypatch.setattr(seats, "run_seat", seat_ok)
+    monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 0.0)  # spend reset
+    stop_hook.drain_queue(cfg)
+    assert packets
+    for p in packets:
+        assert persisted in p  # the packet's change section byte-equals the artifact
+    rows = [json.loads(ln) for ln in open(tmp_path / "cr.jsonl", encoding="utf-8")]
+    assert [r["outcome"] for r in rows] == ["parked-over-cap", "audited"]
+
+
 def test_drain_skips_patch_claimed_by_live_reviewer(tmp_path, monkeypatch):
     # QA round 4 blocker: drain_queue ran a parked commit job with NO (repo_root, patch_id)
     # claim, so it could review the same patch concurrently with the push sweep (double

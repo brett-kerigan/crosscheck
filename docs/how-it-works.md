@@ -139,10 +139,18 @@ point of authority around the same pipeline:
   delete the shim in agent-writable `.git/`. What crosscheck does is notice — the shim's sha256
   is verified against the engine-side registry (`gate_installs.json`) on every pass, and a
   mismatch or deletion emits a `GATE-TAMPER` stream event, degrades `health.json`, and warns at
-  every session start. An attestation gap is detected the same way: each gated pass records the
-  pushed head (`remote`, `local_sha`) in `push_attestations.jsonl`, and a remote-tracking head
-  found carrying commits no attested push recorded — a `--no-verify` bypass, or a push from an
-  ungated clone — raises `GATE-GAP` with the same per-repo health latch and session warning.
+  every session start. An attestation gap is detected the same way, per remote ref: each gated
+  pass records every pushed ref's head (`remote`, `ref_heads`) in `push_attestations.jsonl`,
+  and a remote-tracking ref whose head carries commits reachable from no head an attested push
+  recorded **for that same remote and ref** — never a cross-ref union — raises `GATE-GAP` with
+  the same per-repo health latch and session warning. The gate also checks at push time: a
+  pre-push line whose current remote head is not among that ref's attested heads means commits
+  were pushed around the gate since the last gated pass, and `GATE-GAP` latches immediately
+  while the current push is still gated normally. Three honest limits: a ref with no attested
+  history is not checked at all (nothing was promised for it); a git failure during the check
+  makes it inconclusive — warned, latches left exactly as they were, never a verdict either
+  way; and a bypassed commit absorbed under a later gated push of its descendant to the same
+  ref is detected at that later push (the interloper check) but never blocked retroactively.
   The enforcement ceiling lives outside this repo: a harness deny rule on
   `git push --no-verify` and a server-side pre-receive mirror.
 

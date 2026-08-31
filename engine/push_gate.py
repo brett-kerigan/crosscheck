@@ -33,6 +33,27 @@ def _range_shas(cwd, local_sha, remote_sha):
     return [s for s in out.splitlines() if s.strip()]
 
 
+def attested_ref_heads(root):
+    """{(remote, remote_ref): [attested pushed heads, oldest first]} for one repo, from
+    the attestation journal — the per-(remote, ref) baseline both the gap checker
+    (commit_hook.check_attestation_gap) and decide()'s interloper check compare against.
+    Rows older than the ref_heads field carry no ref identity and cannot feed a per-ref
+    comparison — skipped; detection resumes as ref-stamped rows accrue."""
+    heads = {}
+    if os.path.isfile(ATTESTATIONS):
+        with open(ATTESTATIONS, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if row.get("repo_root") != root:
+                    continue
+                for ref, sha in (row.get("ref_heads") or {}).items():
+                    heads.setdefault((row.get("remote"), ref), []).append(sha)
+    return heads
+
+
 # Human cause line per uncovered outcome. ANY outcome outside COVERED_OUTCOMES — this
 # table's rows and anything it has never heard of — blocks: uncovered is uncovered.
 _UNCOVERED_CAUSE = {
@@ -47,16 +68,34 @@ _UNCOVERED_CAUSE = {
 
 def decide(lines, cwd, config, remote=None):
     root = common.repo_root(cwd)
+    attested = attested_ref_heads(root)
     shas = []
     heads = []  # each non-deletion line's pushed head, push order — attested below
+    ref_heads = {}  # remote_ref -> pushed head: the gap checker's per-ref baseline
     for ln in lines:
         parts = ln.split()
         if len(parts) != 4:
             continue
-        _lref, local_sha, _rref, remote_sha = parts
+        _lref, local_sha, rref, remote_sha = parts
         if set(local_sha) == {"0"}:
             continue  # deletion: nothing new ships
         heads.append(local_sha)
+        ref_heads[rref] = local_sha
+        # Gate-time interloper detection (QA round 4): where this remote/ref HAS an
+        # attestation history, a current remote head that is not among its attested
+        # heads means commits were pushed around the gate (--no-verify, an ungated
+        # clone) since our last gated pass — latch GATE-GAP now, even though the
+        # bypassed commits are about to be absorbed as ancestors of this push (which
+        # would hide them from the post-hoc ancestry check forever). Detection only:
+        # the CURRENT push is still gated normally below.
+        hist = attested.get((remote, rref), [])
+        if hist and set(remote_sha) != {"0"} and remote_sha not in hist:
+            commit_hook.latch_gate_gap(
+                root, [rref],
+                f"⚠ {remote}/{rref} in {root} sits at {remote_sha[:12]}, a head no "
+                f"attested gated push to that ref recorded — commits were pushed around "
+                f"the gate (--no-verify, or an ungated clone). Detected, not prevented; "
+                f"the current push is still gated normally.")
         shas += _range_shas(cwd, local_sha, remote_sha)
     reviewed = commit_hook.reviewed_patch_ids(root)
     swept = {}
@@ -99,12 +138,15 @@ def decide(lines, cwd, config, remote=None):
                 f"  python engine/resolve.py override {root} \"<reason>\"")
         return 1, head + "\n" + rows + acts
     with open(ATTESTATIONS, "a", encoding="utf-8") as f:
-        # remote + local_sha per spec §3; local_shas keeps EVERY pushed head so the
-        # attestation-gap detector (commit_hook.check_attestation_gap) can verify each
-        # remote-tracking ref of a multi-branch push, not just the last line's.
+        # remote + local_sha per spec §3. ref_heads maps each pushed remote_ref to its
+        # head — the attestation-gap detector (commit_hook.check_attestation_gap) and
+        # the interloper check above compare PER (remote, ref), so every ref of a
+        # multi-branch push needs its own attested head. local_sha/local_shas stay for
+        # legacy readers.
         f.write(json.dumps({"repo_root": root, "remote": remote,
                             "local_sha": heads[-1] if heads else None,
-                            "local_shas": heads, "n_commits": len(shas),
+                            "local_shas": heads, "ref_heads": ref_heads,
+                            "n_commits": len(shas),
                             "override_id": (override or {}).get("override_id"),
                             "ts": time.strftime("%Y-%m-%d %H:%M:%S")},
                            ensure_ascii=False) + "\n")

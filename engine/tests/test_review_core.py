@@ -175,6 +175,29 @@ def test_park_path_keeps_commit_identity_in_queue_record(tmp_path, monkeypatch):
     assert set(job2) == {"task", "artifact", "source"} and job2["source"] is None
 
 
+def test_park_path_stores_fitted_artifact_not_raw_slice(tmp_path, monkeypatch):
+    # QA round 4 blocker: the park path stored artifact[:60000] — a raw slice that cuts
+    # mid-line with no marker and differs from the seats._fit_to_budget text persisted to
+    # artifacts/<task_id>.diff. The queued artifact must be the FITTED text: bounded AND
+    # byte-faithful (truncation marker, section/line boundaries, a genuine prefix).
+    monkeypatch.setattr(seats, "run_seat", _fake_seats([]))
+    monkeypatch.setattr(seats, "todays_spend", lambda ch, repo: 99.0)  # over cap -> park
+    monkeypatch.setattr(review_core, "QUEUE", str(tmp_path / "queue"))
+    big = "diff --git a/a.py b/a.py\n" + "\n".join(f"+line {i}" for i in range(11000))
+    assert len(big) > 100_000
+    cfg = _config()
+    out = review_core.review(_task(tmp_path), big, cfg)
+    assert out == {"status": "parked-over-cap"}
+    job = json.load(open(tmp_path / "queue" / "t_eq1.json", encoding="utf-8"))
+    fitted = seats._fit_to_budget(big, cfg["packet_caps"]["change_chars"])
+    assert job["artifact"] == fitted
+    assert "[REVIEW PACKET TRUNCATED" in job["artifact"]
+    assert len(job["artifact"]) <= cfg["packet_caps"]["change_chars"]
+    # Fitting an already-fitted text is a NO-OP — this is what makes the drained packet's
+    # change section byte-identical to the persisted artifact (build_packet re-fits).
+    assert seats._fit_to_budget(fitted, cfg["packet_caps"]["change_chars"]) == fitted
+
+
 def test_outcome_carries_seat_health_data_per_turn_behavior_unchanged(tmp_path, monkeypatch):
     # One planned seat errors: the outcome REPORTS it (n_errors / n_parsed — data, not a
     # behavior flag). Status stays "audited" and nothing raises: the per-turn caller

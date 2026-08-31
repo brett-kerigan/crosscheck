@@ -83,17 +83,24 @@ def review(task, artifact, config, source=None):
                 "would_mini": plan["mini"], "would_gemini": plan["gemini"]}
     repo = routing.repo_name(task["cwd"], config)
     cap = routing.cap_for(task["cwd"], config)
+    caps = config.get("packet_caps", {})
     if seats.todays_spend("live", repo) >= cap:
         os.makedirs(QUEUE, exist_ok=True)
         with open(os.path.join(QUEUE, task["task_id"] + ".json"), "w", encoding="utf-8") as f:
             # source rides along so a parked COMMIT review drains as a commit review
             # (trigger/commit/patch_id stamp intact) — per-turn parks record None.
-            json.dump({"task": task, "artifact": artifact[:60000], "source": source},
-                      f, ensure_ascii=False)
+            # The artifact is stored FITTED (seats._fit_to_budget at the packet's own
+            # change cap): bounded AND byte-faithful — truncation marker at a line
+            # boundary, never a silent [:60000] slice — and fitting an already-fitted
+            # text is a no-op, so the drained packet's change section stays
+            # byte-identical to the persisted artifacts/<task_id>.diff (QA round 4).
+            json.dump({"task": task,
+                       "artifact": seats._fit_to_budget(artifact,
+                                                        caps.get("change_chars", 40000)),
+                       "source": source}, f, ensure_ascii=False)
         stream.emit("PARKED", f"daily ${cap:.2f} cap reached for {repo} — "
                     f"review queued, will run when spend allows")
         return {"status": "parked-over-cap"}
-    caps = config.get("packet_caps", {})
     # a capped artifact is an INCOMPLETE audit, never a quiet one.
     truncated = len(artifact) > caps.get("change_chars", 40000)
     packet = seats.build_packet(task.get("prompt", ""), project_context(task["cwd"]),
